@@ -1,140 +1,100 @@
-
 from opcua import Client, ua
 
 
 class Conexao_Opc:
+    """Cliente OPC UA utilizado pelo supervisório industrial."""
 
     def __init__(self, url):
-        # Endereço do servidor OPC UA
-        self.url = url
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError("O endereço do servidor OPC UA não foi informado.")
+        self.url = url.strip()
 
-    # =====================================
-    # VALIDAÇÃO DO NODEID E DO VALOR
-    # =====================================
-
-    def __validar(self, node, valor=None):
-
+    @staticmethod
+    def __validar(node, valor=None):
         if not isinstance(node, str):
             return False
-
-        # Padrão: "ns=1;s=Main.Start"
-        if not node.startswith("ns="):
+        if not node.startswith("ns=") or ";s=" not in node:
             return False
-
-        if ";s=" not in node:
+        if valor is not None and not isinstance(valor, (bool, int, float)):
             return False
-
-        if valor is not None:
-            if not isinstance(valor, (bool, int, float)):
-                return False
-
         return True
 
-    # =====================================
-    # CONEXÃO COM O CLP VIA OPC UA
-    # =====================================
-
     def __conectar(self):
-
         cliente = Client(self.url)
         cliente.connect()
-
         return cliente
 
-    def __obter_node(self, cliente, node):
-
+    @staticmethod
+    def __obter_node(cliente, node):
         return cliente.get_node(node)
 
-    # =====================================
-    # LEITURA DE VALORES
-    # =====================================
-
     def leitura_valor(self, node):
-
-        if self.__validar(node) == True:
-
-            client = self.__conectar()
-
-            try:
-                no_leitura = self.__obter_node(
-                    client,
-                    node
-                )
-
-                valor = no_leitura.get_value()
-
-                return valor
-
-            finally:
-                client.disconnect()
-
-        else:
+        if not self.__validar(node):
             return None
 
-    # =====================================
-    # ESCRITA DE VALORES BOOLEANOS
-    # =====================================
-
-    def escrita_bool(self, node, valor):
-
-        if self.__validar(node, valor) == False:
-            return False
-
-        if isinstance(valor, bool) == False:
-            return False
-
         client = self.__conectar()
-
         try:
-            no_escrita = self.__obter_node(
-                client,
-                node
-            )
-
-            no_escrita.set_value(
-                ua.DataValue(
-                    ua.Variant(
-                        valor,
-                        ua.VariantType.Boolean
-                    )
-                )
-            )
-
-            return True
-
+            no_leitura = self.__obter_node(client, node)
+            return no_leitura.get_value()
         finally:
             client.disconnect()
 
-    # =====================================
-    # ESCRITA DE VALORES REAIS
-    # =====================================
+    def leitura_varios(self, nodes):
+        """Lê várias variáveis usando uma única sessão OPC UA."""
+        if not isinstance(nodes, (list, tuple)) or not nodes:
+            raise ValueError("Informe uma lista não vazia de NodeIds OPC UA.")
 
-    def escrita_float(self, node, valor):
+        lista_nodes = list(nodes)
+        invalidos = [node for node in lista_nodes if not self.__validar(node)]
+        if invalidos:
+            raise ValueError(f"NodeIds OPC UA inválidos: {invalidos}")
 
-        if self.__validar(node, valor) == False:
-            return False
+        client = self.__conectar()
+        try:
+            resultado = {}
+            for node_id in lista_nodes:
+                try:
+                    resultado[node_id] = self.__obter_node(client, node_id).get_value()
+                except Exception as erro:
+                    raise RuntimeError(
+                        f"Falha ao ler a variável OPC UA {node_id}: {erro}"
+                    ) from erro
+            return resultado
+        finally:
+            client.disconnect()
 
-        if isinstance(valor, (int, float)) == False:
+    def escrita_bool(self, node, valor):
+        if not self.__validar(node, valor) or not isinstance(valor, bool):
             return False
 
         client = self.__conectar()
-
         try:
-            no_escrita = self.__obter_node(
-                client,
-                node
-            )
-
+            no_escrita = self.__obter_node(client, node)
             no_escrita.set_value(
                 ua.DataValue(
-                    ua.Variant(
-                        float(valor),
-                        ua.VariantType.Float
-                    )
+                    ua.Variant(valor, ua.VariantType.Boolean)
                 )
             )
-
             return True
+        finally:
+            client.disconnect()
 
+    def escrita_float(self, node, valor):
+        if (
+            not self.__validar(node, valor)
+            or isinstance(valor, bool)
+            or not isinstance(valor, (int, float))
+        ):
+            return False
+
+        client = self.__conectar()
+        try:
+            no_escrita = self.__obter_node(client, node)
+            no_escrita.set_value(
+                ua.DataValue(
+                    ua.Variant(float(valor), ua.VariantType.Float)
+                )
+            )
+            return True
         finally:
             client.disconnect()

@@ -1,5 +1,8 @@
+
+import html
 import json
 import os
+import time
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -346,482 +349,618 @@ def tela_login(log):
 # COMUNICAÇÃO OPC UA COM O SIMULADOR
 # =====================================
 
+# =====================================
+# COMUNICAÇÃO OPC UA — NOVO PROCESSO OIP
+# =====================================
+
+# O IP abaixo é o endpoint usado no diagnóstico realizado no Mac.
+# Pode ser substituído no .env por OPC_UA_URL, sem alterar o código.
 URL_OPC = os.getenv(
     "OPC_UA_URL",
     "opc.tcp://10.211.55.3:4843",
-)
+).strip()
 
-NODE_START = "ns=1;s=Main.Start"
-NODE_SENSOR = "ns=1;s=Main.Sensor"
-NODE_MOTOR = "ns=1;s=Main.Motor"
-NODE_VELOCIDADE = "ns=1;s=Main.Velocidade"
+OPC_NAMESPACE_INDEX = int(os.getenv("OPC_NAMESPACE_INDEX", "1"))
+OPC_NODE_PREFIX = os.getenv("OPC_NODE_PREFIX", "Main").strip()
+
+if OPC_NAMESPACE_INDEX < 0:
+    raise ValueError("OPC_NAMESPACE_INDEX não pode ser negativo.")
+if not OPC_NODE_PREFIX:
+    raise ValueError("OPC_NODE_PREFIX não pode ficar vazio.")
+
+
+def _node_id(nome):
+    return f"ns={OPC_NAMESPACE_INDEX};s={OPC_NODE_PREFIX}.{nome}"
+
+
+# Os 33 sinais abaixo correspondem às variáveis do programa Main.
+# Os três temporizadores publicam ET e Q (seis nós adicionais), mas não
+# precisam ser gravados no histórico principal do supervisório.
+TAGS_OIP = {}
+
+_TAGS_BOOL = [
+    "Start", "Reset", "Sensor1", "Sensor2",
+    "Esteira1Rodando", "Esteira2Rodando", "Esteira3Rodando",
+    "Esteira4Rodando", "Esteira5Rodando",
+    "ExecutarRobo", "RoboConcluido", "HabilitarRobo", "VacuoRobo",
+    "ExecutarRobo2", "RoboConcluido2", "HabilitarRobo2", "VacuoRobo2",
+    "MemoriaSensor1", "TravaSensor2",
+    "MotorEsteira1", "MotorEsteira2", "MotorEsteira3",
+    "MotorEsteira4", "MotorEsteira5",
+]
+_TAGS_INT = ["ComandoRobo", "ComandoRobo2", "Etapa", "Etapa2"]
+_TAGS_REAL = [
+    "VelocidadeEsteira1", "VelocidadeEsteira2", "VelocidadeEsteira3",
+    "VelocidadeEsteira4", "VelocidadeEsteira5",
+]
+
+for _nome in _TAGS_BOOL:
+    TAGS_OIP[_nome] = {"node": _node_id(_nome), "tipo": "BOOL"}
+for _nome in _TAGS_INT:
+    TAGS_OIP[_nome] = {"node": _node_id(_nome), "tipo": "INT"}
+for _nome in _TAGS_REAL:
+    TAGS_OIP[_nome] = {"node": _node_id(_nome), "tipo": "REAL"}
+
+# Apenas essas duas entradas são comandos do supervisório.
+NODE_START = TAGS_OIP["Start"]["node"]
+NODE_RESET = TAGS_OIP["Reset"]["node"]
+
+ETAPAS_ROBO_1 = {
+    0: "Aguardando início do ciclo",
+    10: "Indo buscar caixas no pallet",
+    20: "Aguardando tempo de vácuo / transporte",
+    30: "Posicionando caixas na esteira",
+    40: "Aguardando tempo de vácuo / retorno",
+    50: "Retornando para Home",
+    60: "Ciclo do robô finalizado",
+}
+
+ETAPAS_ROBO_2 = {
+    0: "Aguardando Sensor 2",
+    5: "Parada temporizada antes do movimento",
+    10: "Confirmando início do movimento",
+    15: "Deslocando-se até as caixas",
+    20: "Aguardando tempo de vácuo / transporte ao pallet",
+    30: "Depositando caixas no pallet",
+    40: "Aguardando tempo de vácuo / retorno",
+    50: "Retornando para Home",
+    60: "Finalizando e liberando as esteiras",
+}
 
 
 def obter_conexao_opc():
-    """
-    Reutiliza a classe Conexao_Opc fornecida pelo professor.
-    A classe abre e fecha a conexão a cada leitura/escrita.
-    """
+    """Reutiliza a classe OPC UA do projeto com o endpoint do novo OIP."""
+    if not URL_OPC:
+        raise RuntimeError("A variável OPC_UA_URL não contém um endpoint OPC UA.")
+
     if (
-        "opc" not in st.session_state
-        or st.session_state.get("opc_url") != URL_OPC
+        "opc_oip" not in st.session_state
+        or st.session_state.get("opc_oip_url") != URL_OPC
     ):
-        st.session_state.opc = Conexao_Opc(URL_OPC)
-        st.session_state.opc_url = URL_OPC
+        st.session_state.opc_oip = Conexao_Opc(URL_OPC)
+        st.session_state.opc_oip_url = URL_OPC
 
-    return st.session_state.opc
+    return st.session_state.opc_oip
 
 
-# =====================================
-# REGISTRAR LEITURAS REAIS NO MYSQL
-# =====================================
+def _normalizar_valor_oip(nome, valor, tipo):
+    if valor is None:
+        raise ValueError(f"A variável {nome} retornou valor vazio.")
 
-def registrar_leitura_sensor(sensor, valor, unidade, equipamento="Esteira 01"):
-    conexao = None
-    cursor = None
+    if tipo == "BOOL":
+        if isinstance(valor, bool):
+            return valor
+        if isinstance(valor, (int, float)) and valor in (0, 1):
+            return bool(valor)
+        raise TypeError(f"A variável {nome} deveria ser BOOL; retornou {valor!r}.")
 
-    try:
-        conexao = conectar_banco()
-        cursor = conexao.cursor()
+    if tipo == "INT":
+        if isinstance(valor, bool):
+            raise TypeError(f"A variável {nome} retornou BOOL em vez de INT.")
+        return int(valor)
 
-        sql = """
-            INSERT INTO leituras_sensores (
-                equipamento, sensor, valor, unidade
-            )
-            VALUES (%s, %s, %s, %s)
-        """
+    if tipo == "REAL":
+        if isinstance(valor, bool):
+            raise TypeError(f"A variável {nome} retornou BOOL em vez de REAL.")
+        return float(valor)
 
-        cursor.execute(
-            sql,
-            (equipamento, sensor, valor, unidade),
+    raise ValueError(f"Tipo IEC não reconhecido para {nome}: {tipo}")
+
+
+def ler_tags_oip():
+    """Lê as 33 tags do processo usando uma única sessão OPC UA."""
+    opc = obter_conexao_opc()
+    nomes = list(TAGS_OIP)
+    node_ids = [TAGS_OIP[nome]["node"] for nome in nomes]
+    valores_brutos = opc.leitura_varios(node_ids)
+
+    leitura = {}
+    for nome in nomes:
+        item = TAGS_OIP[nome]
+        leitura[nome] = _normalizar_valor_oip(
+            nome,
+            valores_brutos[item["node"]],
+            item["tipo"],
         )
 
-        conexao.commit()
-        return True
+    leitura["data_hora"] = datetime.now()
+    return leitura
 
-    except Exception:
+
+def _equipamento_da_tag_oip(nome):
+    for indice in range(1, 6):
+        if nome in (
+            f"Esteira{indice}Rodando",
+            f"MotorEsteira{indice}",
+            f"VelocidadeEsteira{indice}",
+        ):
+            return f"Esteira {indice:02d}"
+
+    if nome == "Sensor1" or nome == "MemoriaSensor1":
+        return "Sensor 01"
+    if nome == "Sensor2" or nome == "TravaSensor2":
+        return "Sensor 02"
+
+    if nome in {
+        "ComandoRobo", "ExecutarRobo", "RoboConcluido",
+        "HabilitarRobo", "VacuoRobo", "Etapa",
+    }:
+        return "Robô 01"
+    if nome in {
+        "ComandoRobo2", "ExecutarRobo2", "RoboConcluido2",
+        "HabilitarRobo2", "VacuoRobo2", "Etapa2",
+    }:
+        return "Robô 02"
+
+    return "Sistema"
+
+
+def _valor_para_mysql_oip(valor):
+    if isinstance(valor, bool):
+        return int(valor)
+    if isinstance(valor, (int, float)):
+        return valor
+    raise TypeError(f"Valor OPC UA não suportado: {type(valor).__name__}")
+
+
+def _tag_mudou_oip(nome, atual, anterior):
+    if TAGS_OIP[nome]["tipo"] == "REAL":
+        return abs(float(atual) - float(anterior)) >= 0.001
+    return atual != anterior
+
+
+def _descricao_evento_tag_oip(nome, valor):
+    if nome == "Start":
+        return "Processo geral habilitado" if valor else "Processo geral desabilitado"
+    if nome == "Reset":
+        return "Sinal de RESET ativo" if valor else "Sinal de RESET liberado"
+    if nome in ("Sensor1", "Sensor2"):
+        numero = "01" if nome == "Sensor1" else "02"
+        return f"Caixa detectada no Sensor {numero}" if valor else f"Sensor {numero} livre"
+    if nome == "TravaSensor2":
+        return "Intertravamento do Sensor 02 ativo" if valor else "Intertravamento do Sensor 02 liberado"
+    if nome == "MemoriaSensor1":
+        return "Memória do Sensor 01 ativa" if valor else "Memória do Sensor 01 limpa"
+
+    for indice in range(1, 6):
+        if nome == f"MotorEsteira{indice}":
+            return f"Comando do motor da Esteira {indice:02d}: {'LIGADO' if valor else 'DESLIGADO'}"
+        if nome == f"Esteira{indice}Rodando":
+            return f"Feedback da Esteira {indice:02d}: {'RODANDO' if valor else 'PARADA'}"
+        if nome == f"VelocidadeEsteira{indice}":
+            return f"Referência de velocidade da Esteira {indice:02d}: {float(valor):+.2f}"
+
+    if nome in ("Etapa", "Etapa2"):
+        robo = "01" if nome == "Etapa" else "02"
+        return f"Robô {robo} avançou para a etapa {valor}"
+
+    if nome in ("ComandoRobo", "ComandoRobo2"):
+        robo = "01" if nome == "ComandoRobo" else "02"
+        return f"Robô {robo}: comando {valor}"
+
+    return f"{nome}: {valor}"
+
+
+def registrar_dados_oip(leitura_atual, leitura_anterior, log):
+    """Grava alterações imediatas e uma amostra completa a cada 10 segundos."""
+    nomes = list(TAGS_OIP)
+    alteradas = []
+
+    if leitura_anterior is not None:
+        alteradas = [
+            nome for nome in nomes
+            if _tag_mudou_oip(nome, leitura_atual[nome], leitura_anterior.get(nome))
+        ]
+
+    agora = leitura_atual["data_hora"]
+    ultima_amostra_completa = st.session_state.get("oip_ultima_amostra_completa")
+    intervalo_vencido = (
+        ultima_amostra_completa is None
+        or (agora - ultima_amostra_completa).total_seconds() >= 10
+    )
+
+    # Na primeira leitura e a cada 10 segundos grava-se uma fotografia completa.
+    # Entre essas amostras, grava apenas as variáveis que mudaram.
+    if leitura_anterior is None or intervalo_vencido:
+        nomes_para_gravar = nomes
+    else:
+        nomes_para_gravar = alteradas
+
+    if nomes_para_gravar:
+        conexao = None
+        cursor = None
+        linhas = []
+        for nome in nomes_para_gravar:
+            item = TAGS_OIP[nome]
+            unidade = "m/s" if item["tipo"] == "REAL" and nome.startswith("Velocidade") else item["tipo"]
+            if item["tipo"] == "INT":
+                unidade = "INT"
+            linhas.append((
+                _equipamento_da_tag_oip(nome),
+                nome,
+                _valor_para_mysql_oip(leitura_atual[nome]),
+                unidade,
+            ))
+
+        try:
+            conexao = conectar_banco()
+            cursor = conexao.cursor()
+            cursor.executemany(
+                """
+                INSERT INTO leituras_sensores (
+                    equipamento, sensor, valor, unidade
+                ) VALUES (%s, %s, %s, %s)
+                """,
+                linhas,
+            )
+            conexao.commit()
+            st.session_state.oip_ultima_gravacao = agora
+            if leitura_anterior is None or intervalo_vencido:
+                st.session_state.oip_ultima_amostra_completa = agora
+            st.session_state.oip_erro_mysql = None
+        except Exception as erro:
+            if conexao is not None:
+                conexao.rollback()
+            mensagem = str(erro)
+            if st.session_state.get("oip_erro_mysql") != mensagem:
+                st.warning(f"OPC UA está lendo o processo, mas o MySQL não gravou as leituras: {mensagem}")
+                log.registrar("ERROR", f"Falha ao gravar leituras do OIP no MySQL: {mensagem}")
+                st.session_state.oip_erro_mysql = mensagem
+        finally:
+            if cursor is not None:
+                cursor.close()
+            if conexao is not None:
+                conexao.close()
+
+    # Eventos operacionais entram no MySQL apenas quando há transição de estado.
+    if leitura_anterior is not None:
+        for nome in alteradas:
+            equipamento = _equipamento_da_tag_oip(nome)
+            mensagem = _descricao_evento_tag_oip(nome, leitura_atual[nome])
+            if hasattr(log, "registrar_evento_processo"):
+                log.registrar_evento_processo(equipamento, mensagem, nivel="INFO")
+
+
+def renderizar_planta_oip(leitura):
+    """Representação HTML/CSS animada das cinco esteiras, sensores e robôs."""
+    cartoes_esteiras = []
+    for indice in range(1, 6):
+        motor = leitura[f"MotorEsteira{indice}"]
+        feedback = leitura[f"Esteira{indice}Rodando"]
+        velocidade = leitura[f"VelocidadeEsteira{indice}"]
+        direcao = "←" if velocidade < 0 else "→" if velocidade > 0 else "—"
+        sentido = "Reverso" if velocidade < 0 else "Direto" if velocidade > 0 else "Parada"
+        cartoes_esteiras.append(f"""
+          <div class="oip-belt-card">
+            <div class="oip-belt-title">ESTEIRA {indice:02d}</div>
+            <div class="oip-belt-track {'running' if feedback else 'stopped'}">
+              <span class="oip-box"></span>
+            </div>
+            <div class="oip-belt-arrow">{direcao}</div>
+            <div class="oip-states">
+              <span class="oip-state {'on' if motor else 'off'}">MOTOR {'ON' if motor else 'OFF'}</span>
+              <span class="oip-state {'on' if feedback else 'off'}">{'RODANDO' if feedback else 'PARADA'}</span>
+            </div>
+            <div class="oip-speed">{velocidade:+.2f} · {sentido}</div>
+          </div>
+        """)
+
+    def cartao_robo(sufixo, titulo, etapa, mapa_etapas):
+        if sufixo:
+            habilitado = leitura[f"HabilitarRobo{sufixo}"]
+            executando = leitura[f"ExecutarRobo{sufixo}"]
+            concluido = leitura[f"RoboConcluido{sufixo}"]
+            vacuo = leitura[f"VacuoRobo{sufixo}"]
+            comando = leitura[f"ComandoRobo{sufixo}"]
+        else:
+            habilitado = leitura["HabilitarRobo"]
+            executando = leitura["ExecutarRobo"]
+            concluido = leitura["RoboConcluido"]
+            vacuo = leitura["VacuoRobo"]
+            comando = leitura["ComandoRobo"]
+        descricao = html.escape(mapa_etapas.get(etapa, "Etapa não mapeada"))
+        return f"""
+          <div class="oip-robot {'active' if executando else ''}">
+            <div class="oip-robot-head">
+              <span class="oip-robot-icon">🤖</span>
+              <div><div class="oip-robot-name">{titulo}</div>
+              <div class="oip-robot-command">Comando {comando}</div></div>
+            </div>
+            <div class="oip-robot-states">
+              <span class="oip-state {'on' if habilitado else 'off'}">{'HABILITADO' if habilitado else 'DESABILITADO'}</span>
+              <span class="oip-state {'on' if executando else 'off'}">{'EXECUTANDO' if executando else 'EM ESPERA'}</span>
+              <span class="oip-state {'on' if vacuo else 'off'}">{'VÁCUO ON' if vacuo else 'VÁCUO OFF'}</span>
+              <span class="oip-state {'on' if concluido else 'off'}">{'CONCLUÍDO' if concluido else 'PENDENTE'}</span>
+            </div>
+            <div class="oip-step">ETAPA {etapa} · {descricao}</div>
+          </div>
+        """
+
+    robo1 = cartao_robo("", "ROBÔ 01", leitura["Etapa"], ETAPAS_ROBO_1)
+    robo2 = cartao_robo("2", "ROBÔ 02", leitura["Etapa2"], ETAPAS_ROBO_2)
+    sensor1 = leitura["Sensor1"]
+    sensor2 = leitura["Sensor2"]
+    trava = leitura["TravaSensor2"]
+
+    return f"""
+    <section class="oip-plant">
+      <style>
+        .oip-plant {{background:#0b1b2b;border:1px solid #29445d;border-radius:15px;padding:18px;color:#e6eef8;margin:12px 0 18px}}
+        .oip-plant * {{box-sizing:border-box}}
+        .oip-head {{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}}
+        .oip-title {{font-size:13px;font-weight:850;letter-spacing:1.2px}}
+        .oip-live {{font-size:10px;font-weight:800;color:#55dfc8;background:#10332f;border:1px solid #22665c;border-radius:20px;padding:5px 9px}}
+        .oip-robots {{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:12px}}
+        .oip-robot {{background:#10243a;border:1px solid #304d69;border-radius:11px;padding:12px}}
+        .oip-robot.active {{border-color:#19c8b8;box-shadow:0 0 0 1px rgba(25,200,184,.15)}}
+        .oip-robot-head {{display:flex;align-items:center;gap:10px;margin-bottom:10px}}
+        .oip-robot-icon {{font-size:30px}}
+        .oip-robot-name {{font-size:12px;font-weight:850;letter-spacing:1px}}
+        .oip-robot-command {{font-size:10px;color:#91abc5;margin-top:3px}}
+        .oip-robot-states,.oip-states {{display:flex;flex-wrap:wrap;gap:5px}}
+        .oip-state {{display:inline-block;border-radius:20px;padding:4px 7px;font-size:9px;font-weight:800;letter-spacing:.2px}}
+        .oip-state.on {{background:#103c35;color:#65e6c8;border:1px solid #216b5b}}
+        .oip-state.off {{background:#253342;color:#9eb0c2;border:1px solid #3b5064}}
+        .oip-step {{font-size:10px;color:#c5d5e5;padding-top:9px}}
+        .oip-sensors {{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 13px}}
+        .oip-sensor {{background:#10243a;border:1px solid #304d69;border-radius:9px;padding:8px 10px;font-size:10px;display:flex;align-items:center;gap:7px}}
+        .oip-lamp {{width:11px;height:11px;border-radius:50%;background:#16b981;box-shadow:0 0 7px #16b981;display:inline-block}}
+        .oip-lamp.detected {{background:#ef4444;box-shadow:0 0 7px #ef4444}}
+        .oip-sensor.locked {{border-color:#b7791f;color:#f6c76b}}
+        .oip-belts {{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}}
+        .oip-belt-card {{position:relative;min-width:0;background:#10243a;border:1px solid #304d69;border-radius:10px;padding:9px 8px;text-align:center}}
+        .oip-belt-title {{font-size:10px;font-weight:850;letter-spacing:.6px;margin-bottom:8px}}
+        .oip-belt-track {{height:40px;position:relative;overflow:hidden;border:4px solid #71869b;border-radius:7px;background:repeating-linear-gradient(90deg,#34495b 0 8px,#1e2e3e 8px 16px)}}
+        .oip-belt-track.running {{animation:oip-track .6s linear infinite}}
+        .oip-box {{position:absolute;top:6px;left:12%;width:18px;height:18px;border:1px solid #f4c47d;background:#d99b4a;border-radius:3px}}
+        .oip-belt-track.running .oip-box {{animation:oip-box 3s linear infinite}}
+        .oip-belt-arrow {{font-size:16px;font-weight:900;color:#4dd8ca;margin:3px 0}}
+        .oip-states {{justify-content:center}}
+        .oip-belt-card .oip-state {{font-size:8px;padding:3px 5px}}
+        .oip-speed {{font-size:9px;color:#adbed0;margin-top:7px}}
+        .oip-note {{font-size:10px;color:#91a9c2;margin-top:12px}}
+        @keyframes oip-track {{from{{background-position:0 0}}to{{background-position:16px 0}}}}
+        @keyframes oip-box {{from{{left:8%}}to{{left:78%}}}}
+        @media(max-width:900px){{.oip-belts{{grid-template-columns:repeat(2,minmax(0,1fr))}}}}
+        @media(max-width:600px){{.oip-robots{{grid-template-columns:1fr}}.oip-belts{{grid-template-columns:1fr}}}}
+      </style>
+      <div class="oip-head">
+        <div class="oip-title">CÉLULA AUTOMATIZADA · CINCO ESTEIRAS / DOIS ROBÔS</div>
+        <div class="oip-live">● LEITURA OPC UA</div>
+      </div>
+      <div class="oip-robots">{robo1}{robo2}</div>
+      <div class="oip-sensors">
+        <div class="oip-sensor"><span class="oip-lamp {'detected' if sensor1 else ''}"></span>SENSOR 01 · {'CAIXA DETECTADA' if sensor1 else 'LIVRE'}</div>
+        <div class="oip-sensor"><span class="oip-lamp {'detected' if sensor2 else ''}"></span>SENSOR 02 · {'CAIXA DETECTADA' if sensor2 else 'LIVRE'}</div>
+        <div class="oip-sensor {'locked' if trava else ''}">INTERTRAVAMENTO · {'ATIVO' if trava else 'LIBERADO'}</div>
+      </div>
+      <div class="oip-belts">{''.join(cartoes_esteiras)}</div>
+      <div class="oip-note">Os estados, velocidades, etapas e animações são alimentados pelas variáveis do PLC. O supervisório não comanda os motores nem os movimentos individuais dos robôs.</div>
+    </section>
+    """
+
+
+def _escrever_bool_oip(nome, valor, log, descricao):
+    if nome not in ("Start", "Reset"):
+        st.error("O supervisório só está autorizado a escrever Start e Reset nesta etapa.")
         return False
 
-    finally:
-        if cursor is not None:
-            cursor.close()
+    try:
+        sucesso = obter_conexao_opc().escrita_bool(TAGS_OIP[nome]["node"], bool(valor))
+        if not sucesso:
+            st.error(f"O CLP não confirmou a escrita da variável {nome}.")
+            return False
 
-        if conexao is not None:
-            conexao.close()
+        if hasattr(log, "registrar_evento_processo"):
+            log.registrar_evento_processo("Sistema", descricao, nivel="INFO")
+        st.success(descricao)
+        return True
+    except Exception as erro:
+        mensagem = f"Falha ao escrever {nome} no PLC via OPC UA: {erro}"
+        log.registrar("ERROR", mensagem)
+        st.error(mensagem)
+        return False
 
-
-# =====================================
-# MONITORAMENTO REAL DO PROCESSO
-# =====================================
 
 @st.fragment(run_every=2)
 def monitorar_processo_opc(log):
-    """Lê as variáveis reais do CLP, registra eventos e apresenta alertas."""
+    """Lê o processo OIP, grava o histórico e apresenta estados em tempo real."""
     try:
-        opc = obter_conexao_opc()
+        leitura_atual = ler_tags_oip()
+        leitura_anterior = st.session_state.get("oip_ultima_leitura")
 
-        start = opc.leitura_valor(NODE_START)
-        sensor = opc.leitura_valor(NODE_SENSOR)
-        motor = opc.leitura_valor(NODE_MOTOR)
-        velocidade = opc.leitura_valor(NODE_VELOCIDADE)
+        registrar_dados_oip(leitura_atual, leitura_anterior, log)
+        st.session_state.oip_ultima_leitura = leitura_atual
+        st.session_state.oip_ultimo_erro = None
 
-        if any(valor is None for valor in (start, sensor, motor, velocidade)):
-            raise RuntimeError("O CLP não retornou todas as variáveis esperadas.")
-
-        leitura_atual = {
-            "start": bool(start),
-            "sensor": bool(sensor),
-            "motor": bool(motor),
-            "velocidade": float(velocidade),
-            "data_hora": datetime.now(),
-        }
-        leitura_anterior = st.session_state.get("opc_ultima_leitura")
-
-        # Registra cada mudança uma única vez, comparando com a leitura anterior.
-        if leitura_anterior is not None:
-            if leitura_atual["motor"] != leitura_anterior["motor"]:
-                estado = "LIGADA" if leitura_atual["motor"] else "DESLIGADA"
-                log.registrar_evento_processo(
-                    "Esteira 01",
-                    f"Estado da esteira alterado para {estado}",
-                )
-
-            if leitura_atual["sensor"] != leitura_anterior["sensor"]:
-                estado_sensor = (
-                    "Caixa detectada" if leitura_atual["sensor"] else "Sensor livre"
-                )
-                log.registrar_evento_processo(
-                    "Esteira 01",
-                    f"Sensor de presença: {estado_sensor}",
-                )
-
-            if leitura_atual["start"] != leitura_anterior["start"]:
-                estado_start = "iniciado" if leitura_atual["start"] else "parado"
-                log.registrar_evento_processo(
-                    "Esteira 01",
-                    f"Processo {estado_start} pelo comando de partida",
-                )
-
-            if abs(leitura_atual["velocidade"] - leitura_anterior["velocidade"]) >= 0.001:
-                log.registrar_evento_processo(
-                    "Esteira 01",
-                    f"Velocidade alterada para {leitura_atual['velocidade']:.2f} m/s",
-                )
-
-        # Histórico curto para visualização em tempo real.
-        if "leituras_processo" not in st.session_state:
-            st.session_state.leituras_processo = []
-
-        st.session_state.leituras_processo.append({
-            "Horário": leitura_atual["data_hora"].strftime("%H:%M:%S"),
-            "Velocidade (m/s)": round(leitura_atual["velocidade"], 3),
-        })
-        st.session_state.leituras_processo = st.session_state.leituras_processo[-30:]
-
-        # Persiste as variáveis a cada 10 segundos e sempre que houver mudança.
-        agora = datetime.now()
-        ultima_gravacao = st.session_state.get("opc_ultima_gravacao")
-
-        houve_mudanca = (
-            leitura_anterior is None
-            or leitura_atual["motor"] != leitura_anterior["motor"]
-            or leitura_atual["sensor"] != leitura_anterior["sensor"]
-            or leitura_atual["start"] != leitura_anterior["start"]
-            or abs(leitura_atual["velocidade"] - leitura_anterior["velocidade"]) >= 0.001
+        esteiras_rodando = sum(
+            1 for indice in range(1, 6)
+            if leitura_atual[f"Esteira{indice}Rodando"]
         )
+        # Um robô só conta como executando quando está habilitado pelo PLC
+        # e recebeu o sinal de execução. Isso evita contar um Execute antigo
+        # quando o processo já foi desabilitado.
+        robos_executando = sum((
+            leitura_atual["Start"] and leitura_atual["HabilitarRobo"] and leitura_atual["ExecutarRobo"],
+            leitura_atual["Start"] and leitura_atual["HabilitarRobo2"] and leitura_atual["ExecutarRobo2"],
+        ))
+        sensores_acionados = sum((
+            leitura_atual["Sensor1"],
+            leitura_atual["Sensor2"],
+        ))
 
-        intervalo_vencido = (
-            ultima_gravacao is None
-            or (agora - ultima_gravacao).total_seconds() >= 10
-        )
-
-        if houve_mudanca or intervalo_vencido:
-            resultados = [
-                registrar_leitura_sensor(
-                    "Estado do motor", int(leitura_atual["motor"]), "BOOL"
-                ),
-                registrar_leitura_sensor(
-                    "Sensor de presença", int(leitura_atual["sensor"]), "BOOL"
-                ),
-                registrar_leitura_sensor(
-                    "Comando de partida", int(leitura_atual["start"]), "BOOL"
-                ),
-                registrar_leitura_sensor(
-                    "Velocidade da esteira", leitura_atual["velocidade"], "m/s"
-                ),
-            ]
-
-            if all(resultados):
-                st.session_state.opc_ultima_gravacao = agora
-            else:
-                st.warning("Uma ou mais leituras do CLP não foram gravadas no MySQL.")
-
-        # Alertas baseados somente nos sinais disponíveis no CLP.
-        alertas_atuais = []
-
-        if leitura_atual["start"] and not leitura_atual["motor"]:
-            alertas_atuais.append(
-                "Comando de partida ativo, mas o motor não confirmou funcionamento."
-            )
-
-        if leitura_atual["motor"] and leitura_atual["velocidade"] <= 0:
-            alertas_atuais.append("Motor ligado sem velocidade configurada.")
-
-        if leitura_atual["sensor"] and not leitura_atual["motor"]:
-            alertas_atuais.append(
-                "Caixa detectada com a esteira parada. Verifique o processo."
-            )
-
-        alertas_anteriores = st.session_state.get("opc_alertas_ativos", [])
-
-        for alerta in alertas_atuais:
-            if alerta not in alertas_anteriores:
-                log.registrar_evento_processo(
-                    "Esteira 01",
-                    f"ALERTA: {alerta}",
-                    nivel="WARNING",
-                )
-
-        for alerta in alertas_anteriores:
-            if alerta not in alertas_atuais:
-                log.registrar_evento_processo(
-                    "Esteira 01",
-                    f"Alerta normalizado: {alerta}",
-                )
-
-        st.session_state.opc_alertas_ativos = alertas_atuais
-
-        # Registra a recuperação da comunicação OPC UA.
-        if st.session_state.get("opc_ultimo_erro"):
-            log.registrar_evento_processo(
-                "Esteira 01",
-                "Comunicação OPC UA restabelecida com o CLP",
-            )
-            st.session_state.opc_ultimo_erro = None
-
-        # Guarda a leitura atual depois de comparar e registrar transições.
-        st.session_state.opc_ultima_leitura = leitura_atual
-
-        # Indicadores operacionais.
         col1, col2, col3, col4 = st.columns(4)
+        col1.metric("Processo", "HABILITADO" if leitura_atual["Start"] else "PARADO")
+        col2.metric("Esteiras em movimento", f"{esteiras_rodando}/5")
+        col3.metric("Sensores acionados", f"{sensores_acionados}/2")
+        col4.metric("Robôs executando", f"{robos_executando}/2")
 
-        with col1:
-            st.metric("Estado da esteira", "LIGADA" if leitura_atual["motor"] else "PARADA")
-
-        with col2:
-            st.metric(
-                "Sensor de presença",
-                "CAIXA DETECTADA" if leitura_atual["sensor"] else "LIVRE",
+        st.markdown("#### Comandos gerais do processo")
+        cmd1, cmd2, cmd3 = st.columns(3)
+        with cmd1:
+            if st.button(
+                "▶ Habilitar processo",
+                type="primary",
+                use_container_width=True,
+                disabled=leitura_atual["Start"],
+                key="oip_btn_start",
+            ):
+                if _escrever_bool_oip(
+                    "Start", True, log,
+                    "Comando START enviado: célula industrial habilitada pelo supervisório",
+                ):
+                    st.rerun()
+        with cmd2:
+            if st.button(
+                "■ Desabilitar processo",
+                use_container_width=True,
+                disabled=not leitura_atual["Start"],
+                key="oip_btn_stop",
+            ):
+                if _escrever_bool_oip(
+                    "Start", False, log,
+                    "Comando START desligado: célula industrial desabilitada pelo supervisório",
+                ):
+                    st.rerun()
+        with cmd3:
+            reset_seguro = (
+                not leitura_atual["Start"]
+                and not leitura_atual["Sensor1"]
+                and not leitura_atual["Sensor2"]
+                and not leitura_atual["ExecutarRobo"]
+                and not leitura_atual["ExecutarRobo2"]
+                and all(not leitura_atual[f"MotorEsteira{i}"] for i in range(1, 6))
+                and all(not leitura_atual[f"Esteira{i}Rodando"] for i in range(1, 6))
             )
+            if st.button(
+                "↻ Pulso de RESET",
+                use_container_width=True,
+                disabled=not reset_seguro,
+                help="Disponível com Start desligado, sensores livres, esteiras paradas e robôs sem movimento.",
+                key="oip_btn_reset",
+            ):
+                if _escrever_bool_oip("Reset", True, log, "Pulso de RESET enviado ao PLC"):
+                    try:
+                        time.sleep(0.25)
+                        if not obter_conexao_opc().escrita_bool(NODE_RESET, False):
+                            st.error("O RESET foi acionado, mas não foi possível confirmar sua liberação.")
+                        else:
+                            st.success("Sinal de RESET liberado.")
+                    except Exception as erro:
+                        log.registrar("ERROR", f"Falha ao liberar RESET no PLC: {erro}")
+                        st.error(f"Falha ao liberar RESET: {erro}")
+                    st.rerun()
 
-        with col3:
-            st.metric("Velocidade", f"{leitura_atual['velocidade']:.2f} m/s")
+        st.caption(
+            "START habilita a lógica geral dos dois robôs e das esteiras, conforme o PLC. "
+            "A desabilitação comum não substitui um botão de emergência físico."
+        )
 
-        with col4:
-            st.metric("Comando de partida", "ATIVO" if leitura_atual["start"] else "INATIVO")
+        st.markdown("#### Representação visual da célula")
+        st.html(renderizar_planta_oip(leitura_atual))
 
-        # Representação didática da esteira, caixa e sensor com HTML/CSS.
-        classe_esteira = "running" if leitura_atual["motor"] else "stopped"
-        classe_sensor = "detected" if leitura_atual["sensor"] else "free"
-        classe_caixa = "box-visible" if leitura_atual["sensor"] else "box-hidden"
+        st.markdown("#### Diagnóstico das cinco esteiras")
+        linhas_esteiras = []
+        for indice in range(1, 6):
+            velocidade = leitura_atual[f"VelocidadeEsteira{indice}"]
+            sentido = "Reverso" if velocidade < 0 else "Direto" if velocidade > 0 else "Parado"
+            linhas_esteiras.append({
+                "Equipamento": f"Esteira {indice:02d}",
+                "Motor": "Ligado" if leitura_atual[f"MotorEsteira{indice}"] else "Desligado",
+                "Feedback": "Rodando" if leitura_atual[f"Esteira{indice}Rodando"] else "Parada",
+                "Referência (m/s)": f"{velocidade:+.2f}",
+                "Sentido": sentido,
+            })
+        st.dataframe(pd.DataFrame(linhas_esteiras), use_container_width=True, hide_index=True)
 
-        visual = f"""
-        <style>
-        .planta-processo {{
-            background: #10243a; border: 1px solid #31506c;
-            border-radius: 12px; padding: 22px; color: #e8f2fc; margin: 12px 0;
-        }}
-        .planta-titulo {{ font-size: 15px; font-weight: 750; margin-bottom: 18px; }}
-        .linha-planta {{ display: flex; align-items: center; gap: 18px; }}
-        .motor-planta {{ background: #1c3852; border: 2px solid #63809d;
-            border-radius: 10px; padding: 15px 12px; text-align: center; min-width: 88px; }}
-        .esteira-planta {{ flex: 1; min-width: 120px; height: 65px; position: relative;
-            border: 6px solid #8193a5; border-radius: 9px; background: #18202a; overflow: hidden; }}
-        .esteira-superficie {{ height: 100%; background: repeating-linear-gradient(
-            90deg, #34495b 0px, #34495b 12px, #1e2e3e 12px, #1e2e3e 24px); }}
-        .esteira-planta.running .esteira-superficie {{ animation: movimentoEsteira .6s linear infinite; }}
-        .caixa-planta {{ position: absolute; width: 27px; height: 27px; top: 13px;
-            left: 12%; background: #d99b4a; border: 2px solid #f4c47d; border-radius: 3px; }}
-        .caixa-planta.box-hidden {{ display: none; }}
-        .esteira-planta.running .caixa-planta.box-visible {{ animation: movimentoCaixa 4s linear infinite; }}
-        .sensor-planta {{ min-width: 90px; text-align: center; font-size: 12px; }}
-        .lampada-planta {{ display: inline-block; width: 14px; height: 14px;
-            border-radius: 50%; margin-right: 6px; background: #16b981; box-shadow: 0 0 8px #16b981; }}
-        .lampada-planta.detected {{ background: #ef4444; box-shadow: 0 0 9px #ef4444; }}
-        .planta-legenda {{ margin-top: 17px; color: #a9bdd1; font-size: 12px; }}
-        @keyframes movimentoEsteira {{ from {{ background-position: 0 0; }} to {{ background-position: 24px 0; }} }}
-        @keyframes movimentoCaixa {{ from {{ left: 12%; }} to {{ left: 85%; }} }}
-        @media (max-width: 600px) {{ .linha-planta {{ gap: 8px; }} .motor-planta, .sensor-planta {{ min-width: 65px; font-size: 10px; }} }}
-        </style>
-        <div class="planta-processo">
-            <div class="planta-titulo">REPRESENTAÇÃO DO PROCESSO INDUSTRIAL — ESTEIRA 01</div>
-            <div class="linha-planta">
-                <div class="motor-planta">⚙️<br>MOTOR</div>
-                <div class="esteira-planta {classe_esteira}">
-                    <div class="esteira-superficie"></div>
-                    <div class="caixa-planta {classe_caixa}"></div>
-                </div>
-                <div class="sensor-planta">
-                    <span class="lampada-planta {classe_sensor}"></span><br>SENSOR
-                </div>
-            </div>
-            <div class="planta-legenda">
-                Estados e animação associados às leituras recebidas pelo CLP via OPC UA.
-            </div>
-        </div>
-        """
+        st.markdown("#### Sequência dos robôs")
+        robo1, robo2 = st.columns(2)
+        with robo1:
+            etapa1 = leitura_atual["Etapa"]
+            st.markdown("**Robô 01**")
+            st.write(f"Habilitado: {'Sim' if leitura_atual['HabilitarRobo'] else 'Não'}")
+            st.write(f"Executando: {'Sim' if leitura_atual['ExecutarRobo'] else 'Não'}")
+            st.write(f"Vácuo: {'Ligado' if leitura_atual['VacuoRobo'] else 'Desligado'}")
+            st.write(f"Movimento concluído: {'Sim' if leitura_atual['RoboConcluido'] else 'Não'}")
+            st.caption(f"Etapa {etapa1}: {ETAPAS_ROBO_1.get(etapa1, 'Etapa não mapeada')} · Comando {leitura_atual['ComandoRobo']}")
+        with robo2:
+            etapa2 = leitura_atual["Etapa2"]
+            st.markdown("**Robô 02**")
+            st.write(f"Habilitado: {'Sim' if leitura_atual['HabilitarRobo2'] else 'Não'}")
+            st.write(f"Executando: {'Sim' if leitura_atual['ExecutarRobo2'] else 'Não'}")
+            st.write(f"Vácuo: {'Ligado' if leitura_atual['VacuoRobo2'] else 'Desligado'}")
+            st.write(f"Movimento concluído: {'Sim' if leitura_atual['RoboConcluido2'] else 'Não'}")
+            st.caption(f"Etapa {etapa2}: {ETAPAS_ROBO_2.get(etapa2, 'Etapa não mapeada')} · Comando {leitura_atual['ComandoRobo2']}")
 
-        st.html(visual)
+        if leitura_atual["TravaSensor2"]:
+            st.info("Intertravamento do Sensor 02 ativo: o PLC está mantendo a condição de bloqueio prevista na sequência.")
 
-        # Área de alertas operacionais.
-        st.subheader("Alertas do processo")
+        # Histórico curto de velocidade na sessão para acompanhar alterações ao vivo.
+        historico = st.session_state.get("oip_historico_velocidade", [])
+        amostra = {"Horário": leitura_atual["data_hora"].strftime("%H:%M:%S")}
+        for indice in range(1, 6):
+            amostra[f"Esteira {indice:02d}"] = leitura_atual[f"VelocidadeEsteira{indice}"]
+        historico.append(amostra)
+        historico = historico[-60:]
+        st.session_state.oip_historico_velocidade = historico
+        st.markdown("#### Referências de velocidade em tempo real")
+        st.line_chart(pd.DataFrame(historico).set_index("Horário"), height=230)
 
-        if alertas_atuais:
-            for alerta in alertas_atuais:
-                st.warning(alerta)
-        elif leitura_atual["motor"]:
-            st.success("Esteira em operação. Nenhum alerta ativo.")
-        else:
-            st.info("Esteira parada. Nenhuma condição de alerta identificada.")
+        with st.expander("Diagnóstico das 33 variáveis OPC UA"):
+            diagnostico = pd.DataFrame([
+                {
+                    "Variável": nome,
+                    "Tipo": item["tipo"],
+                    "Valor atual": leitura_atual[nome],
+                    "NodeId": item["node"],
+                }
+                for nome, item in TAGS_OIP.items()
+            ])
+            st.dataframe(diagnostico, use_container_width=True, hide_index=True)
 
-        st.caption("Leituras do CLP atualizadas automaticamente a cada 2 segundos.")
-
-        historico = pd.DataFrame(st.session_state.leituras_processo)
-
-        if not historico.empty:
-            st.line_chart(
-                historico,
-                x="Horário",
-                y="Velocidade (m/s)",
-                x_label="Horário",
-                y_label="Velocidade (m/s)",
-            )
+        st.caption("Leitura automática a cada 2 segundos. Histórico operacional salvo no MySQL em cada mudança e, no máximo, a cada 10 segundos.")
 
     except Exception as erro:
-        mensagem_erro = str(erro)
-
-        if st.session_state.get("opc_ultimo_erro") != mensagem_erro:
-            log.registrar(
-                "ERROR",
-                f"Falha na comunicação OPC UA com o CLP: {mensagem_erro}",
-            )
-            log.registrar_evento_processo(
-                "Esteira 01",
-                f"Falha na comunicação OPC UA com o CLP: {mensagem_erro}",
-                nivel="ERROR",
-            )
-            st.session_state.opc_ultimo_erro = mensagem_erro
-
-        st.error(
-            "Não foi possível comunicar com o CLP pelo OPC UA. "
-            "Verifique se o simulador está em execução e se o servidor OPC UA está habilitado."
+        mensagem = str(erro)
+        if st.session_state.get("oip_ultimo_erro") != mensagem:
+            log.registrar("ERROR", f"Falha de comunicação com o novo OIP via OPC UA: {mensagem}")
+            st.session_state.oip_ultimo_erro = mensagem
+        st.error("Não foi possível ler todas as variáveis do novo processo pelo OPC UA.")
+        st.caption(f"Detalhe técnico: {mensagem}")
+        st.info(
+            "Confirme se o Open Industry Project está em execução, se o PLC está em Play "
+            "e se o endpoint OPC_UA_URL aponta para o computador Windows acessível pelo Mac."
         )
-        st.warning("ALERTA: comunicação com o processo industrial interrompida.")
-        st.caption(f"Detalhe técnico: {mensagem_erro}")
 
-
-# =====================================
-# TELA DO PROCESSO
-# =====================================
 
 def tela_processo(log):
     aplicar_estilo()
-
     cabecalho(
-        "Controle do Processo",
-        "Supervisão e controle da esteira transportadora via OPC UA.",
+        "Supervisão do Processo Industrial",
+        "Célula automatizada com cinco esteiras, dois robôs e dois sensores fotoelétricos.",
         "PROCESSO",
     )
-
-    st.html('<div class="section-label">MONITORAMENTO DO CLP</div>')
-
-    with st.container(border=True):
-        monitorar_processo_opc(log)
-
-    leitura = st.session_state.get("opc_ultima_leitura", {})
-    velocidade_atual = float(leitura.get("velocidade", 0.5))
-
-    st.divider()
-    st.html('<div class="section-label">PAINEL DE COMANDOS</div>')
-
-    with st.container(border=True):
-        st.subheader("Esteira 01 — Comandos operacionais")
-
-        col1, col2 = st.columns(2)
-
-        with col1:
-            if st.button(
-                "🟢 Ligar esteira",
-                use_container_width=True,
-                type="primary",
-            ):
-                try:
-                    opc = obter_conexao_opc()
-                    sucesso = opc.escrita_bool(NODE_START, True)
-
-                    if sucesso:
-                        log.registrar(
-                            "INFO",
-                            f"{st.session_state.usuario} enviou comando para ligar a Esteira 01.",
-                        )
-                        st.success("Comando de partida enviado ao CLP.")
-                        st.rerun()
-                    else:
-                        st.error("O CLP não confirmou o envio do comando.")
-
-                except Exception as erro:
-                    log.registrar(
-                        "ERROR",
-                        f"Falha ao ligar a Esteira 01 via OPC UA: {erro}",
-                    )
-                    st.error(f"Erro na comunicação OPC UA: {erro}")
-
-        with col2:
-            if st.button(
-                "🔴 Desligar esteira",
-                use_container_width=True,
-            ):
-                try:
-                    opc = obter_conexao_opc()
-                    sucesso = opc.escrita_bool(NODE_START, False)
-
-                    if sucesso:
-                        log.registrar(
-                            "INFO",
-                            f"{st.session_state.usuario} enviou comando para desligar a Esteira 01.",
-                        )
-                        st.success("Comando de parada enviado ao CLP.")
-                        st.rerun()
-                    else:
-                        st.error("O CLP não confirmou o envio do comando.")
-
-                except Exception as erro:
-                    log.registrar(
-                        "ERROR",
-                        f"Falha ao desligar a Esteira 01 via OPC UA: {erro}",
-                    )
-                    st.error(f"Erro na comunicação OPC UA: {erro}")
-
-        st.divider()
-        st.subheader("Ajuste de velocidade da esteira")
-
-        st.caption(
-            "O valor é enviado ao CLP como REAL, em metros por segundo. "
-            "O valor atual vem da variável Main.Velocidade."
-        )
-
-        with st.form("form_velocidade_esteira"):
-            velocidade_desejada = st.number_input(
-                "Velocidade desejada (m/s)",
-                min_value=0.0,
-                value=max(0.0, velocidade_atual),
-                step=0.1,
-                format="%.2f",
-            )
-
-            enviar_velocidade = st.form_submit_button(
-                "Aplicar velocidade",
-                use_container_width=True,
-                type="primary",
-            )
-
-        if enviar_velocidade:
-            try:
-                opc = obter_conexao_opc()
-                sucesso = opc.escrita_float(
-                    NODE_VELOCIDADE,
-                    float(velocidade_desejada),
-                )
-
-                if sucesso:
-                    log.registrar(
-                        "INFO",
-                        (
-                            f"{st.session_state.usuario} enviou ajuste de "
-                            f"velocidade da Esteira 01 para "
-                            f"{velocidade_desejada:.2f} m/s."
-                        ),
-                    )
-                    st.success("Ajuste de velocidade enviado ao CLP.")
-                    st.rerun()
-                else:
-                    st.error("Não foi possível enviar o ajuste ao CLP.")
-
-            except Exception as erro:
-                log.registrar(
-                    "ERROR",
-                    f"Falha ao ajustar velocidade da Esteira 01 via OPC UA: {erro}",
-                )
-                st.error(
-                    "O servidor OPC UA não aceitou o ajuste de velocidade. "
-                    f"Detalhe: {erro}"
-                )
-
-    st.caption(
-        "O processo é executado no Open Industry Project. "
-        "O supervisório envia comandos e recebe as variáveis do CLP "
-        "pela conexão OPC UA."
-    )
+    monitorar_processo_opc(log)
 
 
 # =====================================
@@ -1016,97 +1155,51 @@ def formatar_tempo(segundos):
     return f"{horas:02d}:{minutos:02d}:{segundos:02d}"
 
 
-def calcular_indicadores_motor(estado_motor, intervalo_maximo_segundos=15):
-    """Calcula tempo observado ligado e acionamentos pelas transições BOOL."""
-    if estado_motor.empty:
-        return (
-            0,
-            0,
-            pd.DataFrame(columns=["dia", "Tempo ligado (minutos)"]),
-            pd.DataFrame(columns=["dia", "Acionamentos"]),
-        )
-
-    dados = estado_motor[["data_hora", "valor_numerico"]].copy()
-    dados = dados.dropna().sort_values("data_hora").reset_index(drop=True)
-
+def _ultimos_valores_por_tag(dados):
     if dados.empty:
-        return (
-            0,
-            0,
-            pd.DataFrame(columns=["dia", "Tempo ligado (minutos)"]),
-            pd.DataFrame(columns=["dia", "Acionamentos"]),
-        )
+        return {}
+    ordenados = dados.sort_values("data_hora")
+    ultimos = ordenados.groupby("sensor", as_index=False).tail(1)
+    return dict(zip(ultimos["sensor"], ultimos["valor_numerico"]))
 
-    dados["estado"] = (dados["valor_numerico"] >= 1).astype(int)
-    dados["estado_anterior"] = dados["estado"].shift(1)
 
-    dados["acionamento"] = (
-        (dados["estado"] == 1) & (dados["estado_anterior"] == 0)
+def _grafico_tags_oip(dados, nomes, titulo, altura=300):
+    st.caption(titulo)
+    recorte = dados[dados["sensor"].isin(nomes)].copy()
+    recorte = recorte.dropna(subset=["data_hora", "valor_numerico"])
+    if recorte.empty:
+        st.info("Ainda não existem amostras suficientes para este gráfico no período.")
+        return
+
+    tabela = recorte.pivot_table(
+        index="data_hora",
+        columns="sensor",
+        values="valor_numerico",
+        aggfunc="last",
+    ).sort_index()
+    tabela = tabela.rename(columns={nome: nome.replace("Esteira", "Esteira ").replace("Sensor", "Sensor ") for nome in tabela.columns})
+    st.line_chart(tabela, height=altura)
+
+
+def _indicadores_esteira(dados, indice, intervalo_maximo_segundos=15):
+    nome = f"Esteira{indice}Rodando"
+    recorte = dados[dados["sensor"] == nome][["data_hora", "valor_numerico"]].copy()
+    recorte = recorte.dropna().sort_values("data_hora")
+    if recorte.empty:
+        return 0, 0.0
+
+    recorte["estado"] = (recorte["valor_numerico"] >= 1).astype(int)
+    anterior = recorte["estado"].shift(1)
+    acionamentos = int(((recorte["estado"] == 1) & (anterior == 0)).sum())
+    recorte["proxima_data"] = recorte["data_hora"].shift(-1)
+    recorte["intervalo"] = (recorte["proxima_data"] - recorte["data_hora"]).dt.total_seconds()
+    valido = (
+        (recorte["estado"] == 1)
+        & (recorte["intervalo"] > 0)
+        & (recorte["intervalo"] <= intervalo_maximo_segundos)
     )
-
-    acionamentos = int(dados["acionamento"].sum())
-
-    dados["proxima_data"] = dados["data_hora"].shift(-1)
-    dados["proximo_estado"] = dados["estado"].shift(-1)
-
-    dados["intervalo_segundos"] = (
-        dados["proxima_data"] - dados["data_hora"]
-    ).dt.total_seconds()
-
-    intervalos_validos = dados[
-        (dados["estado"] == 1)
-        & (dados["proximo_estado"] == 1)
-        & (dados["intervalo_segundos"] > 0)
-        & (dados["intervalo_segundos"] <= intervalo_maximo_segundos)
-    ].copy()
-
-    intervalos_fechamento = dados[
-        (dados["estado"] == 1)
-        & (dados["proximo_estado"] == 0)
-        & (dados["intervalo_segundos"] > 0)
-        & (dados["intervalo_segundos"] <= intervalo_maximo_segundos)
-    ].copy()
-
-    intervalos = pd.concat(
-        [intervalos_validos, intervalos_fechamento],
-        ignore_index=True,
-    )
-
-    tempo_total = (
-        float(intervalos["intervalo_segundos"].sum())
-        if not intervalos.empty
-        else 0.0
-    )
-
-    if intervalos.empty:
-        tempo_por_dia = pd.DataFrame(
-            columns=["dia", "Tempo ligado (minutos)"]
-        )
-    else:
-        intervalos["dia"] = intervalos["data_hora"].dt.date
-
-        tempo_por_dia = (
-            intervalos.groupby("dia")["intervalo_segundos"]
-            .sum()
-            .div(60)
-            .reset_index(name="Tempo ligado (minutos)")
-        )
-
-    if dados[dados["acionamento"]].empty:
-        acionamentos_por_dia = pd.DataFrame(
-            columns=["dia", "Acionamentos"]
-        )
-    else:
-        iniciados = dados[dados["acionamento"]].copy()
-        iniciados["dia"] = iniciados["data_hora"].dt.date
-
-        acionamentos_por_dia = (
-            iniciados.groupby("dia")
-            .size()
-            .reset_index(name="Acionamentos")
-        )
-
-    return tempo_total, acionamentos, tempo_por_dia, acionamentos_por_dia
+    tempo_segundos = float(recorte.loc[valido, "intervalo"].sum())
+    return acionamentos, tempo_segundos
 
 
 # =====================================
@@ -1115,27 +1208,18 @@ def calcular_indicadores_motor(estado_motor, intervalo_maximo_segundos=15):
 
 def tela_graficos():
     aplicar_estilo()
-
     cabecalho(
         "Gráficos e Indicadores",
-        "Histórico das variáveis reais recebidas do CLP pelo OPC UA.",
+        "Histórico das variáveis reais recebidas do novo processo via OPC UA e armazenadas no MySQL.",
         "GRÁFICOS",
     )
 
-    st.html('<div class="section-label">PERÍODO DE ANÁLISE</div>')
-
     periodo = st.selectbox(
         "Selecione o período dos registros",
-        [
-            "Últimas 24 horas",
-            "Últimos 7 dias",
-            "Últimos 30 dias",
-            "Todo o histórico",
-        ],
+        ["Últimas 24 horas", "Últimos 7 dias", "Últimos 30 dias", "Todo o histórico"],
         index=2,
-        key="periodo_graficos_opc",
+        key="periodo_graficos_oip",
     )
-
     if periodo == "Últimas 24 horas":
         inicio = datetime.now() - timedelta(hours=24)
     elif periodo == "Últimos 7 dias":
@@ -1146,24 +1230,22 @@ def tela_graficos():
         inicio = None
 
     engine = None
-
     try:
         engine = criar_engine()
-
         with engine.connect() as conexao:
             if inicio is None:
-                filtro_sql = ""
+                filtro = ""
                 parametros = {}
             else:
-                filtro_sql = "WHERE data_hora >= :inicio"
+                filtro = "WHERE data_hora >= :inicio"
                 parametros = {"inicio": inicio}
 
-            sensores = pd.read_sql_query(
+            leituras = pd.read_sql_query(
                 text(
                     f"""
                     SELECT data_hora, equipamento, sensor, valor, unidade
                     FROM leituras_sensores
-                    {filtro_sql}
+                    {filtro}
                     ORDER BY data_hora ASC
                     """
                 ),
@@ -1171,6 +1253,10 @@ def tela_graficos():
                 params=parametros,
             )
 
+            if inicio is None:
+                filtro_eventos = ""
+            else:
+                filtro_eventos = "AND data_hora >= :inicio"
             eventos = pd.read_sql_query(
                 text(
                     f"""
@@ -1178,7 +1264,7 @@ def tela_graficos():
                     FROM eventos
                     WHERE equipamento IS NOT NULL
                       AND equipamento <> 'Sistema'
-                      {f"AND data_hora >= :inicio" if inicio is not None else ""}
+                      {filtro_eventos}
                     ORDER BY data_hora ASC
                     """
                 ),
@@ -1186,435 +1272,114 @@ def tela_graficos():
                 params=parametros,
             )
 
-        if not sensores.empty:
-            sensores["data_hora"] = pd.to_datetime(
-                sensores["data_hora"], errors="coerce"
-            )
+        if leituras.empty:
+            st.info("Ainda não existem leituras do novo OIP no período. Abra a tela Processo e mantenha o monitoramento ativo para alimentar o histórico.")
+            return
 
-            sensores["valor_numerico"] = pd.to_numeric(
-                sensores["valor"], errors="coerce"
-            )
+        leituras["data_hora"] = pd.to_datetime(leituras["data_hora"], errors="coerce")
+        leituras["valor_numerico"] = pd.to_numeric(leituras["valor"], errors="coerce")
+        leituras["sensor"] = leituras["sensor"].fillna("").astype(str).str.strip()
+        leituras = leituras.dropna(subset=["data_hora", "valor_numerico"])
+        ultimos = _ultimos_valores_por_tag(leituras)
 
-            sensores["sensor_normalizado"] = (
-                sensores["sensor"]
-                .fillna("")
-                .astype(str)
-                .str.strip()
-                .str.casefold()
-            )
-        else:
-            sensores["valor_numerico"] = pd.Series(dtype="float64")
-            sensores["sensor_normalizado"] = pd.Series(dtype="object")
+        # O resumo da tela de Gráficos é histórico: cada tag usa sua última
+        # amostra gravada no MySQL. A execução dos robôs exige habilitação e
+        # comando de execução simultâneos, tal como no supervisório ao vivo.
+        esteiras_rodando = sum(int(ultimos.get(f"Esteira{i}Rodando", 0) >= 1) for i in range(1, 6))
+        motores_ligados = sum(int(ultimos.get(f"MotorEsteira{i}", 0) >= 1) for i in range(1, 6))
+        sensores_acionados = sum(int(ultimos.get(nome, 0) >= 1) for nome in ("Sensor1", "Sensor2"))
+        processo_ativo = bool(ultimos.get("Start", 0) >= 1)
+        robos_executando = sum((
+            int(processo_ativo and ultimos.get("HabilitarRobo", 0) >= 1 and ultimos.get("ExecutarRobo", 0) >= 1),
+            int(processo_ativo and ultimos.get("HabilitarRobo2", 0) >= 1 and ultimos.get("ExecutarRobo2", 0) >= 1),
+        ))
+        ultima_amostra = leituras["data_hora"].max()
+
+        st.html('<div class="section-label">RESUMO DA ÚLTIMA AMOSTRA</div>')
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("Processo", "HABILITADO" if processo_ativo else "PARADO")
+        c2.metric("Esteiras rodando", f"{esteiras_rodando}/5")
+        c3.metric("Motores ligados", f"{motores_ligados}/5")
+        c4.metric("Sensores acionados", f"{sensores_acionados}/2")
+        c5.metric("Robôs executando", f"{robos_executando}/2")
+
+        st.caption(
+            f"{len(leituras):,} leituras numéricas consultadas no MySQL para o período selecionado. "
+            f"Última amostra registrada: {ultima_amostra.strftime('%d/%m/%Y %H:%M:%S')}. "
+            "Este resumo representa o último estado salvo no banco, não uma leitura ao vivo."
+        )
+
+        st.divider()
+        st.subheader("Referências de velocidade das cinco esteiras")
+        _grafico_tags_oip(
+            leituras,
+            [f"VelocidadeEsteira{i}" for i in range(1, 6)],
+            "Velocidade das esteiras",
+        )
+        st.caption("Os valores negativos representam o sentido reverso, conforme definido no programa Structured Text.")
+
+        st.divider()
+        st.subheader("Comando dos motores e feedback das esteiras")
+        nomes_estado = [
+            nome
+            for i in range(1, 6)
+            for nome in (f"MotorEsteira{i}", f"Esteira{i}Rodando")
+        ]
+        _grafico_tags_oip(leituras, nomes_estado, "Estados das esteiras")
+        st.caption("MotorEsteiraN representa o comando do motor; EsteiraNRodando representa o feedback de funcionamento.")
+
+        st.divider()
+        st.subheader("Sensores de presença")
+        _grafico_tags_oip(leituras, ["Sensor1", "Sensor2"], "Sensores")
+        st.caption("0 = sensor livre | 1 = caixa detectada.")
+
+        st.divider()
+        st.subheader("Etapas e execução dos robôs")
+        _grafico_tags_oip(leituras, ["Etapa", "Etapa2"], "Etapas dos robôs")
+        _grafico_tags_oip(leituras, ["ExecutarRobo", "ExecutarRobo2"], "Estado de execução dos robôs", altura=220)
+
+        st.divider()
+        st.subheader("Tempo ligado observado e acionamentos por esteira")
+        indicadores = []
+        for indice in range(1, 6):
+            acionamentos, tempo = _indicadores_esteira(leituras, indice)
+            indicadores.append({
+                "Esteira": f"Esteira {indice:02d}",
+                "Acionamentos observados": acionamentos,
+                "Tempo ligado observado": formatar_tempo(tempo),
+            })
+        st.dataframe(pd.DataFrame(indicadores), use_container_width=True, hide_index=True)
+        st.caption("O tempo ligado é estimado somente entre amostras consecutivas separadas por até 15 segundos; lacunas maiores são desconsideradas.")
 
         if not eventos.empty:
-            eventos["data_hora"] = pd.to_datetime(
-                eventos["data_hora"], errors="coerce"
-            )
+            eventos["data_hora"] = pd.to_datetime(eventos["data_hora"], errors="coerce")
+            eventos_validos = eventos.dropna(subset=["data_hora"]).copy()
+            st.divider()
+            st.subheader("Eventos operacionais por dia")
+            if not eventos_validos.empty:
+                eventos_validos["dia"] = eventos_validos["data_hora"].dt.date
+                por_dia = eventos_validos.groupby("dia").size().reset_index(name="Eventos")
+                st.bar_chart(por_dia, x="dia", y="Eventos", x_label="Dia", y_label="Quantidade de eventos")
 
-            eventos["evento_texto"] = (
-                eventos["evento"].fillna("").astype(str)
-            )
 
-            eventos["evento_normalizado"] = (
-                eventos["evento_texto"].str.casefold()
-            )
-        else:
-            eventos["evento_texto"] = pd.Series(dtype="object")
-            eventos["evento_normalizado"] = pd.Series(dtype="object")
-
-        velocidade = sensores[
-            sensores["sensor_normalizado"].str.contains(
-                "velocidade da esteira", regex=False, na=False
-            )
-            & sensores["unidade"].fillna("").astype(str).str.strip().str.casefold().eq("m/s")
-        ].copy()
-
-        estado_motor = sensores[
-            sensores["sensor_normalizado"].str.contains(
-                "estado do motor", regex=False, na=False
-            )
-        ].copy()
-
-        estado_sensor = sensores[
-            sensores["sensor_normalizado"].str.contains(
-                "sensor de presença", regex=False, na=False
-            )
-            | sensores["sensor_normalizado"].str.contains(
-                "sensor de presenca", regex=False, na=False
-            )
-        ].copy()
-
-        velocidade = velocidade.dropna(
-            subset=["data_hora", "valor_numerico"]
-        )
-
-        estado_motor = estado_motor.dropna(
-            subset=["data_hora", "valor_numerico"]
-        )
-
-        estado_sensor = estado_sensor.dropna(
-            subset=["data_hora", "valor_numerico"]
-        )
-
-        eventos_caixa = eventos[
-            eventos["evento_normalizado"].str.contains(
-                "caixa detectada", regex=False, na=False
-            )
-        ].copy()
-
-        leituras_opc = (
-            len(velocidade) + len(estado_motor) + len(estado_sensor)
-        )
-
-        (
-            tempo_funcionamento_seg,
-            total_acionamentos,
-            tempo_por_dia,
-            acionamentos_por_dia,
-        ) = calcular_indicadores_motor(estado_motor)
-
-        velocidade_atual = (
-            float(velocidade.iloc[-1]["valor_numerico"])
-            if not velocidade.empty
-            else None
-        )
-
-        motor_atual = (
-            "LIGADA"
-            if not estado_motor.empty
-            and int(estado_motor.iloc[-1]["valor_numerico"]) == 1
-            else "PARADA"
-            if not estado_motor.empty
-            else "SEM DADOS"
-        )
-
-        sensor_atual = (
-            "CAIXA DETECTADA"
-            if not estado_sensor.empty
-            and int(estado_sensor.iloc[-1]["valor_numerico"]) == 1
-            else "LIVRE"
-            if not estado_sensor.empty
-            else "SEM DADOS"
-        )
-
-        st.divider()
-        st.html('<div class="section-label">RESUMO DO PROCESSO</div>')
-
-        col1, col2, col3 = st.columns(3)
-        col4, col5, col6 = st.columns(3)
-
-        with col1:
-            st.metric("Leituras reais do CLP", leituras_opc)
-
-        with col2:
-            st.metric("Estado da esteira", motor_atual)
-
-        with col3:
-            st.metric("Sensor de presença", sensor_atual)
-
-        with col4:
-            st.metric(
-                "Velocidade atual",
-                f"{velocidade_atual:.2f} m/s"
-                if velocidade_atual is not None
-                else "SEM DADOS",
-            )
-
-        with col5:
-            st.metric(
-                "Tempo ligado observado",
-                formatar_tempo(tempo_funcionamento_seg),
-            )
-
-        with col6:
-            st.metric("Acionamentos", total_acionamentos)
-
-        st.caption(
-            "Os registros operacionais são consultados separadamente dos logs de autenticação e segurança, que permanecem no AWS CloudWatch. "
-            "Os indicadores acima utilizam somente os registros identificados "
-            "como Estado do motor, Sensor de presença e Velocidade da esteira. "
-            "Os registros antigos de temperatura e RPM não entram nesses indicadores."
-        )
-
-        # VELOCIDADE REAL DA ESTEIRA
-        st.divider()
-        st.subheader("Velocidade da esteira ao longo do tempo")
-
-        if not velocidade.empty:
-            dados_grafico = (
-                velocidade[["data_hora", "valor_numerico"]]
-                .dropna()
-                .sort_values("data_hora")
-            )
-
-            maior_valor = float(dados_grafico["valor_numerico"].max())
-            limite_superior = max(0.6, maior_valor * 1.2)
-
-            especificacao_grafico = {
-                "mark": {
-                    "type": "line",
-                    "point": True,
-                    "strokeWidth": 3,
-                },
-                "height": 350,
-                "encoding": {
-                    "x": {
-                        "field": "data_hora",
-                        "type": "temporal",
-                        "title": "Data e hora",
-                    },
-                    "y": {
-                        "field": "valor_numerico",
-                        "type": "quantitative",
-                        "title": "Velocidade (m/s)",
-                        "scale": {
-                            "domain": [0, limite_superior],
-                            "nice": False,
-                        },
-                    },
-                    "tooltip": [
-                        {
-                            "field": "data_hora",
-                            "type": "temporal",
-                            "title": "Data e hora",
-                        },
-                        {
-                            "field": "valor_numerico",
-                            "type": "quantitative",
-                            "title": "Velocidade (m/s)",
-                            "format": ".2f",
-                        },
-                    ],
-                },
-            }
-
-            st.vega_lite_chart(
-                dados_grafico,
-                spec=especificacao_grafico,
-                use_container_width=True,
-            )
-
-            st.caption(
-                "Dados reais recebidos da variável Main.Velocidade via OPC UA. "
-                "A escala vertical começa em zero."
-            )
-        else:
-            st.info(
-                "Ainda não existem leituras de velocidade da esteira no período. "
-                "Abra a tela Processo e mantenha o monitoramento ativo para gerar o histórico."
-            )
-
-        # ESTADO DO MOTOR / ESTEIRA
-        st.divider()
-        st.subheader("Estado da esteira ao longo do tempo")
-
-        if not estado_motor.empty:
-            estado_motor["estado"] = estado_motor["valor_numerico"].apply(
-                lambda valor: 1 if valor >= 1 else 0
-            )
-
-            st.line_chart(
-                estado_motor,
-                x="data_hora",
-                y="estado",
-                x_label="Data e hora",
-                y_label="Estado (0 = parada, 1 = ligada)",
-            )
-
-            st.caption(
-                "0 = parada | 1 = ligada. Dados registrados a partir da variável Main.Motor."
-            )
-        else:
-            st.info(
-                "Ainda não existem registros do estado do motor/esteira no período."
-            )
-
-        # SENSOR DE PRESENÇA
-        st.divider()
-        st.subheader("Detecção de caixas pelo sensor")
-
-        if not estado_sensor.empty:
-            estado_sensor["deteccao"] = estado_sensor["valor_numerico"].apply(
-                lambda valor: 1 if valor >= 1 else 0
-            )
-
-            st.line_chart(
-                estado_sensor,
-                x="data_hora",
-                y="deteccao",
-                x_label="Data e hora",
-                y_label="Detecção (0 = livre, 1 = caixa)",
-            )
-
-            st.caption(
-                "0 = sensor livre | 1 = caixa detectada. Dados registrados a partir da variável Main.Sensor."
-            )
-        else:
-            st.info(
-                "Ainda não existem registros do sensor de presença no período."
-            )
-
-        # DETECÇÕES POR DIA
-        st.divider()
-        st.subheader("Caixas detectadas por dia")
-
-        if not eventos_caixa.empty:
-            eventos_caixa = eventos_caixa.dropna(subset=["data_hora"])
-            eventos_caixa["dia"] = eventos_caixa["data_hora"].dt.date
-
-            caixas_por_dia = (
-                eventos_caixa.groupby("dia")
-                .size()
-                .reset_index(name="Caixas detectadas")
-            )
-
-            st.bar_chart(
-                caixas_por_dia,
-                x="dia",
-                y="Caixas detectadas",
-                x_label="Dia",
-                y_label="Detecções",
-            )
-
-            st.caption(
-                "Contagem baseada nos eventos de transição para 'Caixa detectada'. "
-                "É uma contagem de detecções, não uma confirmação de peças aprovadas."
-            )
-        else:
-            st.info(
-                "Ainda não existem eventos de detecção de caixas no período selecionado."
-            )
-
-        # EVENTOS POR DIA
-        st.divider()
-        st.subheader("Eventos operacionais por dia")
-
-        eventos_validos = eventos.dropna(subset=["data_hora"]).copy()
-
-        if not eventos_validos.empty:
-            eventos_validos["dia"] = eventos_validos["data_hora"].dt.date
-
-            eventos_por_dia = (
-                eventos_validos.groupby("dia")
-                .size()
-                .reset_index(name="Quantidade de eventos")
-            )
-
-            st.bar_chart(
-                eventos_por_dia,
-                x="dia",
-                y="Quantidade de eventos",
-                x_label="Dia",
-                y_label="Quantidade de eventos",
-            )
-        else:
-            st.info("Não existem eventos registrados no período selecionado.")
-
-        # TEMPO DE FUNCIONAMENTO
-        st.divider()
-        st.subheader("Tempo de funcionamento da esteira por dia")
-
-        if not tempo_por_dia.empty:
-            st.bar_chart(
-                tempo_por_dia,
-                x="dia",
-                y="Tempo ligado (minutos)",
-                x_label="Dia",
-                y_label="Tempo ligado (minutos observados)",
-            )
-        else:
-            st.info(
-                "Ainda não há intervalos consecutivos suficientes com o motor ligado "
-                "para calcular o tempo de funcionamento."
-            )
-
-        st.caption(
-            "O cálculo utiliza as amostras do estado do motor. Intervalos maiores que "
-            "15 segundos são desconsiderados para não presumir funcionamento durante lacunas de registro."
-        )
-
-        # QUANTIDADE DE ACIONAMENTOS
-        st.divider()
-        st.subheader("Acionamentos da esteira por dia")
-
-        if not acionamentos_por_dia.empty:
-            st.bar_chart(
-                acionamentos_por_dia,
-                x="dia",
-                y="Acionamentos",
-                x_label="Dia",
-                y_label="Acionamentos (transição 0 → 1)",
-            )
-        else:
-            st.info(
-                "Ainda não existem transições registradas de motor desligado para ligado."
-            )
-
-        st.caption(
-            "Cada acionamento corresponde a uma transição registrada de 0 (desligado) para 1 (ligado) em Main.Motor."
-        )
-
-        # HISTÓRICO RECENTE DO PROCESSO
-        st.divider()
-        st.subheader("Eventos recentes do processo")
-
-        if not eventos.empty:
-            mascara_processo = eventos["evento_normalizado"].str.contains(
-                "esteira|motor|sensor de presença|sensor de presenca|opc ua|caixa detectada|velocidade|alerta|comando de partida|processo",
-                regex=True,
-                na=False,
-            )
-
-            eventos_processo = eventos.loc[mascara_processo].copy()
-
-            if not eventos_processo.empty:
-                eventos_processo = eventos_processo.sort_values(
-                    "data_hora",
-                    ascending=False,
-                ).head(30)
-
-                eventos_processo = eventos_processo[
-                    ["data_hora", "equipamento", "evento", "usuario", "nivel"]
-                ].rename(
+        with st.expander("Consultar amostras brutas do MySQL"):
+            st.dataframe(
+                leituras.sort_values("data_hora", ascending=False).head(200).rename(
                     columns={
                         "data_hora": "Data e hora",
                         "equipamento": "Equipamento",
-                        "evento": "Evento",
-                        "usuario": "Usuário",
-                        "nivel": "Nível",
+                        "sensor": "Variável",
+                        "valor": "Valor",
+                        "unidade": "Unidade",
                     }
-                )
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
 
-                st.dataframe(
-                    eventos_processo,
-                    use_container_width=True,
-                    hide_index=True,
-                )
-            else:
-                st.info(
-                    "Não existem eventos específicos da esteira ou dos sensores no período."
-                )
-        else:
-            st.info("Ainda não existem eventos do processo no período selecionado.")
-
-        # INDICADORES COMPLEMENTARES
-        st.divider()
-        st.subheader("Indicadores complementares")
-
-        st.info(
-            "O simulador atual disponibiliza Main.Start, Main.Motor, Main.Sensor e "
-            "Main.Velocidade. As detecções do sensor são apresentadas como detecções, "
-            "não como ciclos completos. Temperatura, nível, válvulas e quantidade de "
-            "ciclos somente serão exibidos quando existirem sinais correspondentes no CLP."
-        )
-
-    except Exception:
-
-        st.error(
-            "Não foi possível carregar os gráficos. "
-            "Verifique a conexão com o MySQL e a estrutura das tabelas."
-        )
-
+    except Exception as erro:
+        st.error("Não foi possível carregar os gráficos do novo processo.")
+        st.caption(f"Detalhe técnico: {erro}")
     finally:
         if engine is not None:
             engine.dispose()
