@@ -6,6 +6,7 @@ import time
 from datetime import datetime, timedelta
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 from sqlalchemy import text
 
@@ -373,13 +374,13 @@ def _node_id(nome):
     return f"ns={OPC_NAMESPACE_INDEX};s={OPC_NODE_PREFIX}.{nome}"
 
 
-# Os 33 sinais abaixo correspondem às variáveis do programa Main.
+# Os 34 sinais abaixo correspondem às variáveis do programa Main.
 # Os três temporizadores publicam ET e Q (seis nós adicionais), mas não
 # precisam ser gravados no histórico principal do supervisório.
 TAGS_OIP = {}
 
 _TAGS_BOOL = [
-    "Start", "Reset", "Sensor1", "Sensor2",
+    "Start", "Reset", "Sensor1", "Sensor2", "SensorEntrada",
     "Esteira1Rodando", "Esteira2Rodando", "Esteira3Rodando",
     "Esteira4Rodando", "Esteira5Rodando",
     "ExecutarRobo", "RoboConcluido", "HabilitarRobo", "VacuoRobo",
@@ -468,7 +469,7 @@ def _normalizar_valor_oip(nome, valor, tipo):
 
 
 def ler_tags_oip():
-    """Lê as 33 tags do processo usando uma única sessão OPC UA."""
+    """Lê as 34 tags do processo usando uma única sessão OPC UA."""
     opc = obter_conexao_opc()
     nomes = list(TAGS_OIP)
     node_ids = [TAGS_OIP[nome]["node"] for nome in nomes]
@@ -500,6 +501,8 @@ def _equipamento_da_tag_oip(nome):
         return "Sensor 01"
     if nome == "Sensor2" or nome == "TravaSensor2":
         return "Sensor 02"
+    if nome == "SensorEntrada":
+        return "Sensor de Entrada"
 
     if nome in {
         "ComandoRobo", "ExecutarRobo", "RoboConcluido",
@@ -537,6 +540,8 @@ def _descricao_evento_tag_oip(nome, valor):
     if nome in ("Sensor1", "Sensor2"):
         numero = "01" if nome == "Sensor1" else "02"
         return f"Caixa detectada no Sensor {numero}" if valor else f"Sensor {numero} livre"
+    if nome == "SensorEntrada":
+        return "Caixa detectada no Sensor de Entrada" if valor else "Sensor de Entrada livre"
     if nome == "TravaSensor2":
         return "Intertravamento do Sensor 02 ativo" if valor else "Intertravamento do Sensor 02 liberado"
     if nome == "MemoriaSensor1":
@@ -700,6 +705,7 @@ def renderizar_planta_oip(leitura):
     robo2 = cartao_robo("2", "ROBÔ 02", leitura["Etapa2"], ETAPAS_ROBO_2)
     sensor1 = leitura["Sensor1"]
     sensor2 = leitura["Sensor2"]
+    sensor_entrada = leitura["SensorEntrada"]
     trava = leitura["TravaSensor2"]
 
     return f"""
@@ -752,6 +758,7 @@ def renderizar_planta_oip(leitura):
       <div class="oip-sensors">
         <div class="oip-sensor"><span class="oip-lamp {'detected' if sensor1 else ''}"></span>SENSOR 01 · {'CAIXA DETECTADA' if sensor1 else 'LIVRE'}</div>
         <div class="oip-sensor"><span class="oip-lamp {'detected' if sensor2 else ''}"></span>SENSOR 02 · {'CAIXA DETECTADA' if sensor2 else 'LIVRE'}</div>
+        <div class="oip-sensor"><span class="oip-lamp {'detected' if sensor_entrada else ''}"></span>SENSOR DE ENTRADA · {'CAIXA DETECTADA' if sensor_entrada else 'LIVRE'}</div>
         <div class="oip-sensor {'locked' if trava else ''}">INTERTRAVAMENTO · {'ATIVO' if trava else 'LIBERADO'}</div>
       </div>
       <div class="oip-belts">{''.join(cartoes_esteiras)}</div>
@@ -807,12 +814,13 @@ def monitorar_processo_opc(log):
         sensores_acionados = sum((
             leitura_atual["Sensor1"],
             leitura_atual["Sensor2"],
+            leitura_atual["SensorEntrada"],
         ))
 
         col1, col2, col3, col4 = st.columns(4)
         col1.metric("Processo", "HABILITADO" if leitura_atual["Start"] else "PARADO")
         col2.metric("Esteiras em movimento", f"{esteiras_rodando}/5")
-        col3.metric("Sensores acionados", f"{sensores_acionados}/2")
+        col3.metric("Sensores acionados", f"{sensores_acionados}/3")
         col4.metric("Robôs executando", f"{robos_executando}/2")
 
         st.markdown("#### Comandos gerais do processo")
@@ -847,6 +855,7 @@ def monitorar_processo_opc(log):
                 not leitura_atual["Start"]
                 and not leitura_atual["Sensor1"]
                 and not leitura_atual["Sensor2"]
+                and not leitura_atual["SensorEntrada"]
                 and not leitura_atual["ExecutarRobo"]
                 and not leitura_atual["ExecutarRobo2"]
                 and all(not leitura_atual[f"MotorEsteira{i}"] for i in range(1, 6))
@@ -926,7 +935,7 @@ def monitorar_processo_opc(log):
         st.markdown("#### Referências de velocidade em tempo real")
         st.line_chart(pd.DataFrame(historico).set_index("Horário"), height=230)
 
-        with st.expander("Diagnóstico das 33 variáveis OPC UA"):
+        with st.expander("Diagnóstico das 34 variáveis OPC UA"):
             diagnostico = pd.DataFrame([
                 {
                     "Variável": nome,
@@ -957,7 +966,7 @@ def tela_processo(log):
     aplicar_estilo()
     cabecalho(
         "Supervisão do Processo Industrial",
-        "Célula automatizada com cinco esteiras, dois robôs e dois sensores fotoelétricos.",
+        "Célula automatizada com cinco esteiras, dois robôs e três sensores de presença.",
         "PROCESSO",
     )
     monitorar_processo_opc(log)
@@ -1136,6 +1145,30 @@ def tela_banco_dados():
                     hide_index=True,
                 )
 
+            st.divider()
+            with st.expander("Consultar leituras das variáveis do processo (MySQL)", expanded=False):
+                leituras_db = pd.read_sql_query(
+                    text(
+                        """
+                        SELECT data_hora AS 'Data e hora',
+                               equipamento AS 'Equipamento',
+                               sensor AS 'Variável',
+                               valor AS 'Valor',
+                               unidade AS 'Unidade'
+                        FROM leituras_sensores
+                        ORDER BY data_hora DESC
+                        LIMIT 5000
+                        """
+                    ),
+                    con=conexao,
+                )
+                st.caption("Últimas 5.000 amostras registradas pelo supervisório.")
+                if leituras_db.empty:
+                    st.info("Ainda não existem leituras armazenadas em leituras_sensores.")
+                else:
+                    st.metric("Amostras consultadas", len(leituras_db))
+                    st.dataframe(leituras_db, use_container_width=True, hide_index=True)
+
     except Exception:
         st.error(
             "Não foi possível consultar os registros do MySQL. "
@@ -1163,22 +1196,76 @@ def _ultimos_valores_por_tag(dados):
     return dict(zip(ultimos["sensor"], ultimos["valor_numerico"]))
 
 
-def _grafico_tags_oip(dados, nomes, titulo, altura=300):
-    st.caption(titulo)
+def _grafico_tags_oip(dados, nomes, titulo, altura=330):
+    """Gera gráficos interativos e legíveis a partir do histórico MySQL."""
     recorte = dados[dados["sensor"].isin(nomes)].copy()
     recorte = recorte.dropna(subset=["data_hora", "valor_numerico"])
     if recorte.empty:
         st.info("Ainda não existem amostras suficientes para este gráfico no período.")
         return
 
-    tabela = recorte.pivot_table(
-        index="data_hora",
-        columns="sensor",
-        values="valor_numerico",
-        aggfunc="last",
-    ).sort_index()
-    tabela = tabela.rename(columns={nome: nome.replace("Esteira", "Esteira ").replace("Sensor", "Sensor ") for nome in tabela.columns})
-    st.line_chart(tabela, height=altura)
+    fig = go.Figure()
+    discretas = all(
+        TAGS_OIP.get(nome, {}).get("tipo") in ("BOOL", "INT")
+        for nome in nomes
+    )
+    for nome in nomes:
+        serie = recorte[recorte["sensor"] == nome].sort_values("data_hora")
+        if serie.empty:
+            continue
+        if nome.startswith("VelocidadeEsteira"):
+            rotulo = f"Velocidade da Esteira {nome.removeprefix('VelocidadeEsteira')}"
+        elif nome.startswith("MotorEsteira"):
+            rotulo = f"Motor da Esteira {nome.removeprefix('MotorEsteira')}"
+        elif nome.startswith("Esteira") and nome.endswith("Rodando"):
+            indice = nome.removeprefix("Esteira").removesuffix("Rodando")
+            rotulo = f"Feedback da Esteira {indice}"
+        else:
+            rotulos = {
+                "Sensor1": "Sensor 01",
+                "Sensor2": "Sensor 02",
+                "SensorEntrada": "Sensor de Entrada",
+                "Etapa": "Etapa do Robô 01",
+                "Etapa2": "Etapa do Robô 02",
+                "ExecutarRobo": "Execução do Robô 01",
+                "ExecutarRobo2": "Execução do Robô 02",
+            }
+            rotulo = rotulos.get(nome, nome)
+        fig.add_trace(go.Scatter(
+            x=serie["data_hora"],
+            y=serie["valor_numerico"],
+            mode="lines+markers" if len(serie) < 80 else "lines",
+            name=rotulo,
+            line={"shape": "hv" if discretas else "linear", "width": 2.4},
+            marker={"size": 5},
+            connectgaps=False,
+            hovertemplate="%{x|%d/%m/%Y %H:%M:%S}<br>%{y}<extra>%{fullData.name}</extra>",
+        ))
+    # O título já aparece no cabeçalho da seção do Streamlit. Deixá-lo
+    # novamente dentro do Plotly fazia o título disputar espaço com a legenda.
+    fig.update_layout(
+        template="plotly_dark",
+        height=altura,
+        margin={"l": 52, "r": 24, "t": 82, "b": 48},
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(12,25,40,0.65)",
+        hovermode="x unified",
+        legend={
+            "orientation": "h", "y": 1.12, "x": 0,
+            "yanchor": "bottom", "xanchor": "left",
+            "font": {"size": 11}, "itemwidth": 90,
+        },
+        xaxis={"title": "Data e hora", "showgrid": True, "gridcolor": "rgba(130,155,180,.15)"},
+        yaxis={"title": "Valor", "showgrid": True, "gridcolor": "rgba(130,155,180,.15)"},
+    )
+    if discretas:
+        valores = pd.to_numeric(recorte["valor_numerico"], errors="coerce").dropna()
+        minimo = float(valores.min()) if not valores.empty else 0
+        maximo = float(valores.max()) if not valores.empty else 1
+        # Para etapas inteiras, evita dezenas de rótulos sobrepostos no eixo Y.
+        passo = 1 if maximo - minimo <= 5 else (5 if maximo - minimo <= 30 else 10)
+        fig.update_yaxes(dtick=passo, rangemode="tozero")
+    st.plotly_chart(fig, use_container_width=True, config={"displaylogo": False})
 
 
 def _indicadores_esteira(dados, indice, intervalo_maximo_segundos=15):
@@ -1287,7 +1374,7 @@ def tela_graficos():
         # comando de execução simultâneos, tal como no supervisório ao vivo.
         esteiras_rodando = sum(int(ultimos.get(f"Esteira{i}Rodando", 0) >= 1) for i in range(1, 6))
         motores_ligados = sum(int(ultimos.get(f"MotorEsteira{i}", 0) >= 1) for i in range(1, 6))
-        sensores_acionados = sum(int(ultimos.get(nome, 0) >= 1) for nome in ("Sensor1", "Sensor2"))
+        sensores_acionados = sum(int(ultimos.get(nome, 0) >= 1) for nome in ("Sensor1", "Sensor2", "SensorEntrada"))
         processo_ativo = bool(ultimos.get("Start", 0) >= 1)
         robos_executando = sum((
             int(processo_ativo and ultimos.get("HabilitarRobo", 0) >= 1 and ultimos.get("ExecutarRobo", 0) >= 1),
@@ -1300,7 +1387,7 @@ def tela_graficos():
         c1.metric("Processo", "HABILITADO" if processo_ativo else "PARADO")
         c2.metric("Esteiras rodando", f"{esteiras_rodando}/5")
         c3.metric("Motores ligados", f"{motores_ligados}/5")
-        c4.metric("Sensores acionados", f"{sensores_acionados}/2")
+        c4.metric("Sensores acionados", f"{sensores_acionados}/3")
         c5.metric("Robôs executando", f"{robos_executando}/2")
 
         st.caption(
@@ -1330,8 +1417,8 @@ def tela_graficos():
 
         st.divider()
         st.subheader("Sensores de presença")
-        _grafico_tags_oip(leituras, ["Sensor1", "Sensor2"], "Sensores")
-        st.caption("0 = sensor livre | 1 = caixa detectada.")
+        _grafico_tags_oip(leituras, ["Sensor1", "Sensor2", "SensorEntrada"], "Sensores de presença")
+        st.caption("0 = livre | 1 = caixa detectada. Cada sensor possui uma série identificada na legenda.")
 
         st.divider()
         st.subheader("Etapas e execução dos robôs")
@@ -1359,12 +1446,35 @@ def tela_graficos():
             if not eventos_validos.empty:
                 eventos_validos["dia"] = eventos_validos["data_hora"].dt.date
                 por_dia = eventos_validos.groupby("dia").size().reset_index(name="Eventos")
-                st.bar_chart(por_dia, x="dia", y="Eventos", x_label="Dia", y_label="Quantidade de eventos")
+                fig_eventos = go.Figure(go.Bar(
+                    x=por_dia["dia"].astype(str),
+                    y=por_dia["Eventos"],
+                    marker={"opacity": 0.88},
+                    hovertemplate="%{x}<br>%{y:,} eventos<extra></extra>",
+                ))
+                fig_eventos.update_layout(
+                    template="plotly_dark",
+                    height=320,
+                    margin={"l": 55, "r": 24, "t": 28, "b": 55},
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(12,25,40,0.65)",
+                    xaxis_title="Dia",
+                    yaxis_title="Quantidade de eventos",
+                    xaxis={"type": "category", "tickangle": -30, "showgrid": False},
+                    yaxis={"showgrid": True, "gridcolor": "rgba(130,155,180,.15)", "rangemode": "tozero"},
+                    showlegend=False,
+                )
+                st.plotly_chart(fig_eventos, use_container_width=True, config={"displaylogo": False})
+                maior_dia = por_dia.loc[por_dia["Eventos"].idxmax()]
+                st.caption(
+                    f"Pico: {int(maior_dia['Eventos']):,} eventos em {maior_dia['dia']:%d/%m/%Y}. "
+                    "A escala representa a quantidade real registrada no MySQL."
+                )
 
 
         with st.expander("Consultar amostras brutas do MySQL"):
             st.dataframe(
-                leituras.sort_values("data_hora", ascending=False).head(200).rename(
+                leituras.sort_values("data_hora", ascending=False).head(2000).rename(
                     columns={
                         "data_hora": "Data e hora",
                         "equipamento": "Equipamento",

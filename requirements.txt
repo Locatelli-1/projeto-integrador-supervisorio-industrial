@@ -1,0 +1,9 @@
+streamlit
+pandas
+plotly
+mysql-connector-python
+sqlalchemy
+pymysql
+bcrypt
+boto3
+opcua

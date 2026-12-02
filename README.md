@@ -1,154 +1,97 @@
-# Sistema Supervisório Industrial
+# Sistema Supervisório Industrial — Projeto Integrador
 
-Projeto Integrador desenvolvido em Python e Streamlit para supervisão e controle de um processo industrial simulado.
+Aplicação acadêmica em Python/Streamlit para supervisão de uma célula industrial simulada no Open Industry Project. O OIP/PLC é mantido como projeto independente; este repositório contém o supervisório e suas integrações.
+
+## Processo supervisionado
+
+- Cinco esteiras, dois robôs e três sensores de presença (Sensor1, Sensor2 e SensorEntrada).
+- Leitura das variáveis publicadas pelo PLC por OPC UA.
+- Comandos do supervisório limitados a `Start` e `Reset`, conforme a implementação atual.
+- Histórico das variáveis e transições operacionais armazenado no MySQL.
 
 ## Tecnologias
 
-- Python
-- Streamlit
-- Pandas
-- MySQL
-- SQLAlchemy
-- OPC UA
-- Open Industry Project
-- AWS CloudWatch
-- Boto3
-- Git e GitHub
+Python, Streamlit, Pandas, Plotly, MySQL, SQLAlchemy, OPC UA, Boto3/AWS CloudWatch, Git e GitHub.
 
 ## Funcionalidades
 
-### Login
-- Autenticação de usuários pelo MySQL.
-- Senhas armazenadas com hash bcrypt.
-- Registro de tentativas de login.
-- Registro de acessos bem-sucedidos e malsucedidos.
+### Login e controle de acesso
+- Autenticação no MySQL com hash bcrypt.
+- Verificação do status da conta.
+- Perfis `admin`, `engenheiro` e `operador`, com menus e permissões distintos.
+- Registro de logins, logouts e tentativas inválidas.
 
-### Processo industrial
-- Comunicação OPC UA com o CLP simulado.
-- Monitoramento da esteira transportadora.
-- Leitura do motor e sensor de presença.
-- Leitura e ajuste da velocidade.
-- Comandos para ligar e desligar a esteira.
-- Atualização automática das variáveis.
+### Banco de dados MySQL
 
-### Banco de dados
-- Consulta de eventos no MySQL.
-- Filtros por período, equipamento, usuário e evento.
-- Histórico de leituras dos sensores.
+Banco: `teste_professor`. Tabelas utilizadas: `usuarios`, `eventos` e `leituras_sensores`.
 
-### Gráficos
-- Histórico de velocidade.
-- Estado do motor.
-- Detecções do sensor.
-- Eventos por dia.
-- Tempo de funcionamento observado.
-- Acionamentos da esteira.
+- `usuarios`: contas, hash de senha, perfil e status.
+- `eventos`: eventos operacionais e de segurança, com equipamento, usuário e nível.
+- `leituras_sensores`: amostras de tags OPC UA, com equipamento, variável, valor e unidade.
+- A tela Banco de Dados permite consultar eventos; a tela Gráficos consulta as leituras e apresenta amostras brutas.
+
+O código utiliza as tabelas existentes e não executa migração destrutiva nem apaga registros.
+
+### Gráficos e análise
+- Séries temporais interativas de velocidade das cinco esteiras.
+- Estados de motores e feedbacks de funcionamento.
+- Sensores de presença, incluindo SensorEntrada.
+- Etapas e execução dos dois robôs.
+- Acionamentos observados e estimativa de tempo ligado com critério de lacuna máxima.
+- Eventos operacionais agregados por dia.
 
 ### Monitoramento de segurança
-- Consulta dos logs no AWS CloudWatch.
-- Identificação de tentativas inválidas.
-- Identificação de usuários e horários.
-- Classificação por nível de evento.
-- Detecção de possíveis tentativas de força bruta.
+- Logs locais, persistência de eventos no MySQL e envio/consulta no AWS CloudWatch.
+- Filtros por período, nível e usuário.
+- Indicador de tentativas inválidas de autenticação.
 
-### Cadastro de usuários
-- Cadastro e edição de usuários.
-- Definição de perfis.
-- Ativação e desativação de contas.
-- Controle de acesso por perfil.
+## Configuração
 
-## Perfis
+Crie um ambiente virtual e instale as dependências:
 
-| Perfil | Acesso |
-|---|---|
-| Administrador | Todas as telas |
-| Operador | Processo e gráficos |
-| Engenheiro | Todas, exceto cadastro de usuários |
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install streamlit pandas plotly mysql-connector-python sqlalchemy pymysql bcrypt boto3 opcua
+```
 
-## Estrutura do projeto
+Configure `.env` localmente (não versionar):
 
-- app.py — aplicação principal.
-- telas.py — interfaces do sistema.
-- autenticacao.py — validação de login.
-- conexao_banco.py — conexão com MySQL.
-- classe_gerenciador.py — gerenciamento de eventos e logs.
-- Classe_OPC.py — comunicação OPC UA.
-- criar_usuarios.py — criação de usuários.
-- main.py — consulta de teste ao banco.
-- .gitignore — arquivos excluídos do versionamento.
+```dotenv
+DB_HOST=localhost
+DB_USER=seu_usuario
+DB_PASSWORD=sua_senha
+DB_PORT=3306
+DB_NAME=teste_professor
+OPC_UA_URL=opc.tcp://10.211.55.3:4843
+OPC_NAMESPACE_INDEX=1
+OPC_NODE_PREFIX=Main
+```
 
-## Banco de dados
+As credenciais AWS devem ser fornecidas pelo ambiente seguro da sessão AWS; não inserir chaves no código ou no Git.
 
-Banco utilizado: `teste_professor`
+## Criar usuário inicial
 
-Tabelas principais:
+Execute `python criar_usuarios.py`. O script solicita usuário, perfil e senha no terminal, exige senha com no mínimo 12 caracteres e não contém credenciais padrão.
 
-- `usuarios`: usuários, hashes de senha, perfis e status.
-- `eventos`: eventos operacionais e de segurança.
-- `leituras_sensores`: leituras recebidas do processo industrial.
+## Executar
 
-## Variáveis OPC UA
+```bash
+streamlit run app.py --server.port 8502
+```
 
-| Variável | Descrição |
-|---|---|
-| Main.Start | Comando de partida |
-| Main.Sensor | Sensor de presença |
-| Main.Motor | Estado do motor |
-| Main.Velocidade | Velocidade da esteira |
+Acesse `http://localhost:8502`. O servidor OPC UA e o MySQL precisam estar disponíveis para monitoramento e persistência.
 
-Endereço OPC UA padrão: `opc.tcp://10.211.55.3:4843`
+## Arquivos principais
 
-O endereço pode ser configurado pela variável `OPC_UA_URL`.
+- `app.py`: inicialização, sessão e navegação por perfil.
+- `telas.py`: login, processo, consultas MySQL, gráficos, monitoramento e cadastro.
+- `autenticacao.py`: autenticação e logout.
+- `conexao_banco.py`: conexão MySQL Connector e SQLAlchemy.
+- `classe_gerenciador.py`: logs locais, MySQL e CloudWatch.
+- `Classe_OPC.py`: cliente OPC UA.
+- `criar_usuarios.py`: cadastro inicial seguro.
 
-## AWS CloudWatch
-
-- Grupo: `/projeto-integrador/supervisorio`
-- Região: `us-east-1`
-
-O envio e a consulta dos logs são realizados utilizando Boto3.
-
-As credenciais AWS são configuradas no ambiente local, sem serem inseridas diretamente no código.
-
-## Configuração do ambiente
-
-Criar o ambiente virtual:
-
-`python3 -m venv .venv`
-
-Ativar:
-
-`source .venv/bin/activate`
-
-Instalar as dependências:
-
-`pip install streamlit pandas mysql-connector-python sqlalchemy pymysql bcrypt boto3 opcua`
-
-Configurar o arquivo `.env` na raiz do projeto com as variáveis DB_HOST, DB_USER, DB_PASSWORD, DB_PORT e DB_NAME.
-
-O arquivo `.env` não deve ser publicado no GitHub.
-
-## Executar o sistema
-
-`streamlit run app.py --server.port 8502`
-
-Acesso local: `http://localhost:8502`
-
-O simulador industrial e o servidor OPC UA precisam estar em execução para o monitoramento do processo.
-
-## Observação sobre o processo
-
-O simulador atualmente integrado disponibiliza sinais de partida, motor, sensor de presença e velocidade.
-
-Indicadores de temperatura, nível, válvulas e ciclos completos dependem da futura disponibilização desses sinais no CLP.
-
-## Versionamento
-
-O projeto utiliza Git e GitHub para registrar a evolução do desenvolvimento.
-
-Repositório:
+## Repositório
 
 https://github.com/Locatelli-1/projeto-integrador-supervisorio-industrial
-
-## Objetivo acadêmico
-
-Integrar conhecimentos de automação industrial, controle de processos, programação, comunicação industrial, banco de dados, segurança da informação e visualização de dados.
